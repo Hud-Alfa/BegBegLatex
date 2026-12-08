@@ -1,0 +1,201 @@
+// Command begbeglatex is the local LaTeX editor: it serves the embedded UI on 127.0.0.1 and
+// opens it in the browser.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/begbeglatex/begbeglatex/internal/events"
+	"github.com/begbeglatex/begbeglatex/internal/paths"
+	"github.com/begbeglatex/begbeglatex/internal/prefs"
+	"github.com/begbeglatex/begbeglatex/internal/server"
+	"github.com/begbeglatex/begbeglatex/web"
+)
+
+// version is set at build time with -ldflags "-X main.version=...".
+var version = "dev"
+
+const (
+	idleAfterLastClient = 2 * time.Minute
+	idleBeforeFirst     = 10 * time.Minute
+	shutdownTimeout     = 10 * time.Second
+	logMaxBytes         = 5 << 20
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "begbeglatex:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	fs := flag.NewFlagSet("begbeglatex", flag.ContinueOnError)
+	listen := fs.String("listen", "", "development only: listen on this address instead of 127.0.0.1:<free port>")
+	noBrowser := fs.Bool("no-browser", false, "do not open the browser")
+	showVersion := fs.Bool("version", false, "print the version and exit")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *showVersion {
+		fmt.Println(version)
+		return nil
+	}
+
+	appData, err := paths.AppDataDir()
+	if err != nil {
+		return fmt.Errorf("app data dir: %w", err)
+	}
+	projectsDir, err := paths.DocumentsProjectsDir()
+	if err != nil {
+		return fmt.Errorf("projects dir: %w", err)
+	}
+	for _, d := range []string{appData, projectsDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return err
+		}
+	}
+
+	logw, err := openLog(filepath.Join(appData, "begbeglatex.log"), logMaxBytes)
+	if err != nil {
+		return fmt.Errorf("log file: %w", err)
+	}
+	defer logw.Close()
+	logger := slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, logw), nil))
+
+	lockPath := filepath.Join(appData, "instance.json")
+	if inst, ok := liveInstance(lockPath); ok {
+		url := inst.url()
+		fmt.Println("BegBegLatex is already running:", url)
+		if !*noBrowser {
+			return openBrowser(url)
+		}
+		return nil
+	}
+
+	token, err := newToken()
+	if err != nil {
+		return err
+	}
+	addr := "127.0.0.1:0"
+	if *listen != "" {
+		addr = *listen
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	inst := instance{Port: port, Token: token, PID: os.Getpid()}
+	if err := inst.write(lockPath); err != nil {
+		ln.Close()
+		return fmt.Errorf("instance file: %w", err)
+	}
+	defer inst.remove(lockPath)
+
+	prefsHolder, err := server.LoadPrefs(prefs.Path(appData))
+	if err != nil {
+		logger.Warn("prefs unreadable, using defaults", "err", err)
+	}
+	bus := &events.Bus{}
+	app, err := wire(projectsDir, appData, bus, prefsHolder.Get)
+	if err != nil {
+		ln.Close()
+		return err
+	}
+	defer app.Scheduler.Close()
+
+	quit := make(chan struct{}, 1)
+	requestQuit := func() {
+		select {
+		case quit <- struct{}{}:
+		default:
+		}
+	}
+	idle := newIdleTimer(idleBeforeFirst, idleAfterLastClient, func() {
+		logger.Info("no browser connected, exiting")
+		requestQuit()
+	})
+	defer idle.Stop()
+
+	srv := server.New(server.Deps{
+		Version:   version,
+		Token:     token,
+		Port:      port,
+		Projects:  app.Projects,
+		Scheduler: app.Scheduler,
+		Engine:    app.Engine,
+		History:   app.History,
+		Comments:  app.Comments,
+		Git:       app.Git,
+		Prefs:     prefsHolder,
+		Bus:       bus,
+		UI:        web.Dist,
+		Log:       logger,
+		OnQuit:    requestQuit,
+		OnClients: idle.Clients,
+	})
+	httpSrv := &http.Server{
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+	}
+	httpSrv.RegisterOnShutdown(srv.CloseStreams)
+
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- httpSrv.Serve(ln) }()
+
+	url := inst.url()
+	fmt.Println("BegBegLatex", version, "running at", url)
+	logger.Info("started", "version", version, "addr", ln.Addr().String(), "projects", projectsDir)
+	if !*noBrowser {
+		if err := openBrowser(url); err != nil {
+			logger.Warn("could not open the browser; open the URL printed above", "err", err)
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	select {
+	case <-ctx.Done():
+		logger.Info("signal received, shutting down")
+	case <-quit:
+		logger.Info("quit requested, shutting down")
+	case err := <-serveErr:
+		return err
+	}
+
+	sctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := httpSrv.Shutdown(sctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Warn("shutdown", "err", err)
+	}
+	return nil
+}
+
+func newToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func (i instance) url() string {
+	return "http://127.0.0.1:" + strconv.Itoa(i.Port) + "/?t=" + i.Token
+}
