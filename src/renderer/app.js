@@ -6,6 +6,7 @@ import { settingsDialog, shortcutsDialog } from './panels/dialogs.js';
 import { stateView, toastError, confirmDialog, actionToast, closeMenus } from './ui/overlay.js';
 import { closePopover } from './panels/compile-ui.js';
 import { h, clear, errorMessage } from './ui/dom.js';
+import { migrateLegacyPrefs } from './lib/legacy-prefs.js';
 
 const APP_NAME = 'BegBegLatex';
 const DEFAULT_PREFS = {
@@ -15,7 +16,7 @@ const DEFAULT_PREFS = {
 // Kept per browser. authorName moved to the server prefs (git needs it); a name saved only in
 // this browser by an older version is still read as a fallback.
 const LOCAL_PREFS = [];
-const LEGACY_LOCAL_PREFS = ['authorName'];
+const LEGACY_LOCAL_PREFS = ['authorName', 'authorEmail'];
 
 const app = {
   api: null,
@@ -228,9 +229,15 @@ async function boot() {
       app.api.app.info().catch(() => null),
     ]);
     if (app.unauthorized) return;
-    const local = loadLocalPrefs();
     app.prefs = { ...DEFAULT_PREFS, ...(prefs || {}) };
-    for (const [k, v] of Object.entries(local)) if (LOCAL_PREFS.includes(k) || !app.prefs[k]) app.prefs[k] = v;
+    // Only when the prefs request succeeded; a failed one returns {} and would look empty.
+    if (prefs) {
+      const moved = await migrateLegacyPrefs({
+        keys: LEGACY_LOCAL_PREFS, serverPrefs: prefs, storage: localStorage, save: (p) => app.api.app.setPrefs(p),
+      });
+      Object.assign(app.prefs, moved);
+    }
+    for (const [k, v] of Object.entries(loadLocalPrefs())) if (LOCAL_PREFS.includes(k) || !app.prefs[k]) app.prefs[k] = v;
     app.info = info || app.info;
     app.platform = info?.os || (/mac/i.test(navigator.platform) ? 'darwin' : 'windows');
     document.documentElement.dataset.platform = app.platform;

@@ -20,7 +20,7 @@ import { initialCompileState, reduceCompile, errorCount, compileNotice } from '.
 import { createAutosave, reloadIfClean } from './lib/autosave.js';
 import { lastGoodOf, fetchLastGoodPdf } from './lib/build-sync.js';
 import { createRewatcher } from './lib/watch-sync.js';
-import { newComment, sanitizeReview } from './lib/review-items.js';
+import { newComment, sanitizeReview, sanitizeReport, sanitizeNotice } from './lib/review-items.js';
 import { downloadBlob } from './api/client.js';
 
 const INDEX_EXT = /\.(tex|bib|sty|cls)$/i;
@@ -1173,10 +1173,23 @@ export class Workspace {
 
   async persistReview() {
     try {
-      await this.api.comments.save(this.id, sanitizeReview(this.review));
+      const { items, dropped, repaired } = sanitizeReport(this.review);
+      await this.api.comments.save(this.id, items);
+      if (dropped || repaired) this.syncReviewWith(items, sanitizeNotice(dropped, repaired));
     } catch (e) {
       toastError('Could not save comments', e);
     }
+  }
+
+  // Makes memory match what was saved, so a reload shows the same thing.
+  syncReviewWith(items, notice) {
+    const files = new Set([...this.review.map((i) => i.file), ...items.map((i) => i.file)]);
+    this.review = items;
+    for (const f of files) {
+      if (typeof f === 'string' && f) this.editor.setReviewItems(f, items.filter((i) => i.file === f));
+    }
+    if (this.layout.side === 'review') this.reviewPanel.render();
+    toast(notice, 'error');
   }
 
   addComment({ file, from, to, quote, text }) {

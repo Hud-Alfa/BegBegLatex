@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { newComment, sanitizeReview } from '../../src/renderer/lib/review-items.js';
+import { newComment, sanitizeReview, sanitizeReport, sanitizeNotice } from '../../src/renderer/lib/review-items.js';
 
 describe('newComment', () => {
   it('includes type: comment, which PUT /comments requires', () => {
@@ -36,5 +36,27 @@ describe('sanitizeReview', () => {
 
   it('returns an empty list for a non-array', () => {
     expect(sanitizeReview(undefined)).toEqual([]);
+  });
+});
+
+describe('sanitizeReport', () => {
+  const ok = { id: 'a', type: 'comment', file: 'main.tex', from: 0, to: 2, quote: '', text: 'x', replies: [] };
+
+  it('counts dropped and repaired items', () => {
+    const r = sanitizeReport([ok, { ...ok, id: 'b', from: -1 }, { ...ok, id: 'c', replies: undefined }]);
+    expect(r.items.map((i) => i.id)).toEqual(['a', 'c']);
+    expect(r).toMatchObject({ dropped: 1, repaired: 1 });
+  });
+
+  it('reports nothing for a clean list', () => {
+    expect(sanitizeReport([ok])).toMatchObject({ dropped: 0, repaired: 0 });
+  });
+});
+
+describe('sanitizeNotice', () => {
+  it('words singular and plural', () => {
+    expect(sanitizeNotice(1, 0)).toBe('1 comment could not be saved and was removed');
+    expect(sanitizeNotice(2, 0)).toBe('2 comments could not be saved and were removed');
+    expect(sanitizeNotice(1, 3)).toContain('3 comments were repaired before saving');
   });
 });
