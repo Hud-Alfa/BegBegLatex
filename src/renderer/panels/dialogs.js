@@ -89,7 +89,7 @@ export class SymbolPalette {
     for (const s of list) {
       this.grid.append(h('button', {
         type: 'button', class: 'symbol', title: s.cmd, 'aria-label': `${s.cmd}${s.keywords ? `, ${s.keywords}` : ''}`,
-        onclick: () => this.onInsert(s.cmd.endsWith('{}') ? s.cmd : `${s.cmd} `),
+        onclick: () => this.onInsert(s.cmd),
       }, s.char));
     }
   }
@@ -221,7 +221,8 @@ export function settingsDialog({ prefs, project, info, onPrefs, onProject, texFi
     field('Theme', select([['light', 'Light'], ['dark', 'Dark'], ['system', 'Match system']], prefs.theme, (v) => onPrefs({ theme: v }))),
     field('Font size', select([10, 11, 12, 13, 14, 15, 16, 18, 20, 22].map((n) => [String(n), `${n} px`]), String(prefs.fontSize), (v) => onPrefs({ fontSize: Number(v) }))),
     field('Keybindings', select([['default', 'Default'], ['vim', 'Vim'], ['emacs', 'Emacs']], prefs.keymap, (v) => onPrefs({ keymap: v }))),
-    field('Your name', h('input', { class: 'input', type: 'text', value: prefs.authorName || '', placeholder: 'Shown on comments', onchange: (e) => onPrefs({ authorName: e.target.value.trim() }) })),
+    field('Author name', h('input', { class: 'input', type: 'text', autocomplete: 'name', maxlength: '200', value: prefs.authorName || '', onchange: (e) => onPrefs({ authorName: e.target.value.trim() }) }), 'Shown on comments and used for Git commits.'),
+    field('Author email', h('input', { class: 'input', type: 'email', autocomplete: 'email', maxlength: '200', value: prefs.authorEmail || '', onchange: (e) => onPrefs({ authorEmail: e.target.value.trim() }) }), 'Used for Git commits.'),
     checkbox('Wrap long lines', !!prefs.wrap, (v) => onPrefs({ wrap: v })),
     checkbox('Spell check', !!prefs.spellcheck, (v) => onPrefs({ spellcheck: v }), 'Uses the browser spell checker.'),
     checkbox('Dark PDF preview', !!prefs.pdfDarkMode, (v) => onPrefs({ pdfDarkMode: v })),

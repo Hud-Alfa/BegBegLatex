@@ -130,6 +130,78 @@ describe('autosave', () => {
   });
 });
 
+describe('autosave during a rename', () => {
+  beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] }));
+  afterEach(() => vi.useRealTimers());
+
+  it('holds edits typed while a move is in flight and saves them to the new path', async () => {
+    const srv = slowServer();
+    const buf = { 'old.tex': 'a' };
+    const saver = createAutosave({ write: srv.write, getText: (p) => buf[p] ?? null, delayMs: 300 });
+
+    saver.hold('old.tex');
+    buf['old.tex'] = 'ab';
+    saver.touch('old.tex');
+    vi.advanceTimersByTime(300);
+    const pending = saver.save('old.tex');
+    await flush();
+    expect(srv.write).not.toHaveBeenCalled();
+    expect(saver.status('old.tex').state).toBe('unsaved');
+
+    // The rename landed: the editor buffer now lives under the new path.
+    buf['new.tex'] = buf['old.tex'];
+    delete buf['old.tex'];
+    saver.rename('old.tex', 'new.tex');
+    saver.release('old.tex');
+    await flush();
+    expect(srv.write).toHaveBeenCalledOnce();
+    expect(srv.pending[0].path).toBe('new.tex');
+    expect(srv.pending[0].text).toBe('ab');
+    srv.pending[0].ok();
+    await expect(pending).resolves.toBe(true);
+    expect(saver.hasUnsaved()).toBe(false);
+    expect(srv.disk['old.tex']).toBeUndefined();
+  });
+
+  it('re-keys every path under a moved folder', async () => {
+    const srv = slowServer();
+    const buf = { 'ch/a.tex': 'x' };
+    const saver = createAutosave({ write: srv.write, getText: (p) => buf[p] ?? null, delayMs: 300 });
+    saver.hold('ch');
+    saver.touch('ch/a.tex');
+    vi.advanceTimersByTime(300);
+    buf['parts/a.tex'] = 'x';
+    delete buf['ch/a.tex'];
+    saver.rename('ch', 'parts');
+    saver.release('ch');
+    await flush();
+    expect(srv.pending.map((w) => w.path)).toEqual(['parts/a.tex']);
+    expect(saver.dirtyPaths()).toEqual(['parts/a.tex']);
+  });
+
+  it('saves to the old path when the move failed', async () => {
+    const srv = slowServer();
+    const buf = { 'old.tex': 'a' };
+    const saver = createAutosave({ write: srv.write, getText: (p) => buf[p] ?? null, delayMs: 300 });
+    saver.hold('old.tex');
+    saver.touch('old.tex');
+    vi.advanceTimersByTime(300);
+    saver.release('old.tex');
+    await flush();
+    expect(srv.pending.map((w) => w.path)).toEqual(['old.tex']);
+  });
+
+  it('never reports a missing buffer as saved', async () => {
+    const srv = slowServer();
+    const saver = createAutosave({ write: srv.write, getText: () => null });
+    saver.touch('gone.tex');
+    await expect(saver.save('gone.tex')).resolves.toBe(false);
+    expect(srv.write).not.toHaveBeenCalled();
+    expect(saver.isDirty('gone.tex')).toBe(true);
+    expect(saver.status('gone.tex').state).not.toBe('saved');
+  });
+});
+
 describe('reloadIfClean', () => {
   it('skips the disk version when the buffer was edited during the read', async () => {
     const saver = createAutosave({ write: async () => {}, getText: () => 'typed', delayMs: 10_000 });

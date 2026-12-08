@@ -10,6 +10,15 @@ function asText(v) {
   return JSON.stringify(v, null, 2);
 }
 
+// Git's own wording for a missing user.name / user.email is not actionable inside the app.
+export function gitErrorMessage(e) {
+  const msg = errorMessage(e);
+  if (/author identity unknown|please tell me who you are|unable to auto-detect email/i.test(msg)) {
+    return 'Git needs your name and email. Set Author name and Author email in Settings, then commit again.';
+  }
+  return msg;
+}
+
 export class GitPanel {
   constructor({ api, projectId, gitAvailable, beforeCommit }) {
     this.api = api;
@@ -43,7 +52,7 @@ export class GitPanel {
       this.log(asText(res) || `${label}: done`);
       return res;
     } catch (e) {
-      this.log(`${label} failed: ${errorMessage(e)}`, true);
+      this.log(`${label} failed: ${gitErrorMessage(e)}`, true);
       return undefined;
     } finally {
       this.busy = false;

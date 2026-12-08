@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  commentStart, extractSections, buildOutline, extractLabels, parseBib, wordCount,
+  commentStart, symbolInsertion, extractSections, buildOutline, extractLabels, parseBib, wordCount,
   findMathRanges, mathAt, foldRangeForLine,
 } from '../../src/renderer/lib/latex.js';
 
@@ -99,5 +99,26 @@ describe('foldRangeForLine', () => {
     expect(foldRangeForLine(lines, 0)).toEqual({ fromLine: 0, toLine: 10 });
     expect(foldRangeForLine(lines, 9)).toEqual({ fromLine: 9, toLine: 10 });
     expect(foldRangeForLine(lines, 1)).toBeNull();
+  });
+});
+
+describe('symbolInsertion', () => {
+  it('wraps a math symbol in $...$ outside math', () => {
+    expect(symbolInsertion('\\alpha', 'Text here', 4)).toBe('$\\alpha$');
+  });
+
+  it('inserts the bare command inside inline math and math environments', () => {
+    expect(symbolInsertion('\\alpha', 'a $x + $ b', 7)).toBe('\\alpha ');
+    const env = '\\begin{equation}\n\n\\end{equation}';
+    expect(symbolInsertion('\\sum', env, env.indexOf('\n') + 1)).toBe('\\sum ');
+    expect(symbolInsertion('\\sqrt{}', 'see \\(  \\)', 7)).toBe('\\sqrt{}');
+  });
+
+  it('treats a commented-out $ as text', () => {
+    expect(symbolInsertion('\\beta', '% $x$\nplain', 9)).toBe('$\\beta$');
+  });
+
+  it('leaves text-safe symbols unwrapped', () => {
+    expect(symbolInsertion('\\ldots', 'and so on', 9)).toBe('\\ldots ');
   });
 });

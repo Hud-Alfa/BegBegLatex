@@ -3,7 +3,8 @@ import { bootSession, forgetSession } from './api/auth.js';
 import { Dashboard } from './dashboard.js';
 import { Workspace } from './workspace.js';
 import { settingsDialog, shortcutsDialog } from './panels/dialogs.js';
-import { stateView, toastError, confirmDialog, actionToast } from './ui/overlay.js';
+import { stateView, toastError, confirmDialog, actionToast, closeMenus } from './ui/overlay.js';
+import { closePopover } from './panels/compile-ui.js';
 import { h, clear, errorMessage } from './ui/dom.js';
 
 const APP_NAME = 'BegBegLatex';
@@ -11,8 +12,10 @@ const DEFAULT_PREFS = {
   theme: 'light', fontSize: 14, keymap: 'default', wrap: true, autoCompile: true,
   compileDelayMs: 800, fullPassIdleMs: 3000, compileTimeoutSec: 0, spellcheck: false, pdfDarkMode: false,
 };
-// Not part of the server prefs contract; kept per browser.
-const LOCAL_PREFS = ['authorName'];
+// Kept per browser. authorName moved to the server prefs (git needs it); a name saved only in
+// this browser by an older version is still read as a fallback.
+const LOCAL_PREFS = [];
+const LEGACY_LOCAL_PREFS = ['authorName'];
 
 const app = {
   api: null,
@@ -43,7 +46,7 @@ darkQuery.addEventListener('change', () => {
 
 function loadLocalPrefs() {
   const out = {};
-  for (const k of LOCAL_PREFS) {
+  for (const k of [...LOCAL_PREFS, ...LEGACY_LOCAL_PREFS]) {
     const v = localStorage.getItem(`pref.${k}`);
     if (v !== null) out[k] = v;
   }
@@ -121,7 +124,14 @@ async function leaveWorkspace(retry) {
   return false;
 }
 
+// Menus and popovers are attached to document.body, so they outlive the view that opened them.
+function closeTransient() {
+  closeMenus();
+  closePopover();
+}
+
 async function showDashboard() {
+  closeTransient();
   if (!(await leaveWorkspace(() => showDashboard()))) return;
   if (app.unauthorized) return;
   document.title = APP_NAME;
@@ -140,6 +150,7 @@ async function showDashboard() {
 }
 
 async function openProject(id) {
+  closeTransient();
   if (!(await leaveWorkspace(() => openProject(id)))) return;
   const ws = new Workspace({
     api: app.api, app, projectId: id,
@@ -217,7 +228,9 @@ async function boot() {
       app.api.app.info().catch(() => null),
     ]);
     if (app.unauthorized) return;
-    app.prefs = { ...DEFAULT_PREFS, ...(prefs || {}), ...loadLocalPrefs() };
+    const local = loadLocalPrefs();
+    app.prefs = { ...DEFAULT_PREFS, ...(prefs || {}) };
+    for (const [k, v] of Object.entries(local)) if (LOCAL_PREFS.includes(k) || !app.prefs[k]) app.prefs[k] = v;
     app.info = info || app.info;
     app.platform = info?.os || (/mac/i.test(navigator.platform) ? 'darwin' : 'windows');
     document.documentElement.dataset.platform = app.platform;

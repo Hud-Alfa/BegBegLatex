@@ -310,3 +310,12 @@ export function foldRangeForLine(lines, lineIndex) {
   }
   return null;
 }
+
+// Symbols that also work in running text; every other palette symbol is math-only.
+const TEXT_SAFE_SYMBOLS = new Set(['\\ldots', '\\dagger']);
+
+// Text the symbol palette inserts at pos: wrapped in $...$ when pos is outside math.
+export function symbolInsertion(cmd, text, pos) {
+  if (TEXT_SAFE_SYMBOLS.has(cmd) || mathAt(findMathRanges(text), pos)) return cmd.endsWith('{}') ? cmd : `${cmd} `;
+  return `$${cmd}$`;
+}

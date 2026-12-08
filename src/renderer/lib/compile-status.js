@@ -10,6 +10,7 @@ export function initialCompileState() {
 export function reduceCompile(s, ev) {
   if (!ev || ev.type !== 'compile') return s;
   const next = { ...s, state: ev.state, phase: ev.phase || s.phase };
+  if (ev.lastGoodBuildId) next.lastGoodBuildId = ev.lastGoodBuildId;
   if (ev.state === 'queued' || ev.state === 'running') return next;
   if (ev.state !== 'done' && ev.state !== 'error') return s;
   next.counts = ev.counts || null;

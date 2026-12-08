@@ -87,8 +87,10 @@ export class HistoryPanel {
           'aria-pressed': String(this.selected === e.id),
           onclick: () => this.select(e),
         },
-        h('span', { class: 'history-date' }, formatDate(e.createdAt)),
-        e.label ? h('span', { class: 'badge' }, e.label) : h('span', { class: 'history-auto' }, e.auto ? 'Automatic snapshot' : 'Snapshot'))));
+        h('span', { class: 'history-meta' },
+          h('span', { class: 'history-label' }, e.label || (e.auto ? 'Automatic snapshot' : 'Snapshot')),
+          h('span', { class: 'history-date' }, formatDate(e.createdAt))),
+        h('span', { class: `badge ${e.auto ? 'badge-muted' : ''}`, title: e.auto ? 'Taken automatically' : 'Created by you' }, e.auto ? 'Auto' : 'Manual'))));
     }
     this.list.append(ul);
   }

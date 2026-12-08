@@ -13,11 +13,14 @@ export function retryDelay(attempt) {
 // onChange(path) fires whenever a path's save state changes.
 export function createAutosave({ write, getText, onChange = () => {}, onError = () => {}, delayMs = SAVE_DELAY_MS, timers = globalThis }) {
   const files = new Map();
+  // Paths (and folders) being renamed or moved: their saves wait, or they would recreate the old path.
+  const held = new Set();
+  const isHeld = (path) => [...held].some((p) => path === p || path.startsWith(`${p}/`));
 
   const st = (path) => {
     let s = files.get(path);
     if (!s) {
-      s = { version: 0, saved: 0, inflight: null, inflightVersion: 0, pending: false, keepalive: false, debounce: null, retry: null, attempt: 0, error: null, retryAt: 0, waiters: [] };
+      s = { path, held: false, version: 0, saved: 0, inflight: null, inflightVersion: 0, pending: false, keepalive: false, debounce: null, retry: null, attempt: 0, error: null, retryAt: 0, waiters: [] };
       files.set(path, s);
     }
     return s;
@@ -35,14 +38,24 @@ export function createAutosave({ write, getText, onChange = () => {}, onError = 
     s.waiters = keep;
   }
 
-  async function pump(path, s) {
+  async function pump(s) {
     for (;;) {
       s.pending = false;
+      // Timers and loops use s.path, which follows the state through a rename.
+      const path = s.path;
+      if (isHeld(path)) {
+        s.held = true;
+        break;
+      }
       const text = getText(path);
       const version = s.version;
       if (text == null) {
-        s.saved = version;
-        break;
+        // The buffer is gone, so the edit cannot be written: it stays unsaved, never "saved".
+        s.error = { code: 'ENOBUFFER', message: `The editor buffer for ${path} is gone.` };
+        settle(s, false);
+        onChange(path);
+        onError(path, s.error, s.attempt + 1);
+        return;
       }
       const keepalive = s.keepalive;
       s.keepalive = false;
@@ -58,7 +71,7 @@ export function createAutosave({ write, getText, onChange = () => {}, onError = 
         const delay = retryDelay(s.attempt - 1);
         s.retryAt = Date.now() + delay;
         timers.clearTimeout(s.retry);
-        s.retry = timers.setTimeout(() => { s.retry = null; save(path); }, delay);
+        s.retry = timers.setTimeout(() => { s.retry = null; save(s.path); }, delay);
         settle(s, false);
         onChange(path);
         onError(path, e, s.attempt);
@@ -71,7 +84,7 @@ export function createAutosave({ write, getText, onChange = () => {}, onError = 
       settle(s, true);
       if (!s.pending) break;
     }
-    onChange(path);
+    onChange(s.path);
   }
 
   // Resolves true once the text as of this call is on the server, false if the write failed
@@ -86,10 +99,12 @@ export function createAutosave({ write, getText, onChange = () => {}, onError = 
     const done = new Promise((resolve) => s.waiters.push({ version: s.version, resolve }));
     if (s.inflight) {
       if (s.inflightVersion < s.version) s.pending = true;
+    } else if (isHeld(path)) {
+      s.held = true;
     } else {
       timers.clearTimeout(s.retry);
       s.retry = null;
-      pump(path, s);
+      pump(s);
     }
     return done;
   }
@@ -100,7 +115,7 @@ export function createAutosave({ write, getText, onChange = () => {}, onError = 
       const s = st(path);
       s.version += 1;
       timers.clearTimeout(s.debounce);
-      s.debounce = timers.setTimeout(() => { s.debounce = null; save(path); }, delayMs);
+      s.debounce = timers.setTimeout(() => { s.debounce = null; save(s.path); }, delayMs);
       onChange(path);
     },
     save,
@@ -130,11 +145,28 @@ export function createAutosave({ write, getText, onChange = () => {}, onError = 
       files.delete(path);
       onChange(path);
     },
+    // Re-keys `from` and everything under it to `to`, keeping versions, timers and waiters.
     rename(from, to) {
-      const s = files.get(from);
-      if (!s || from === to) return;
-      files.delete(from);
-      files.set(to, s);
+      if (from === to) return;
+      for (const [p, s] of [...files]) {
+        if (p !== from && !p.startsWith(`${from}/`)) continue;
+        files.delete(p);
+        s.path = to + p.slice(from.length);
+        files.set(s.path, s);
+      }
+    },
+    // Saves of `path` and paths under it wait until release(path). Hold before the rename
+    // request, rename() after it succeeds, then release: held edits are written to the new path.
+    hold(path) {
+      held.add(path);
+    },
+    release(path) {
+      held.delete(path);
+      for (const s of [...files.values()]) {
+        if (!s.held || isHeld(s.path)) continue;
+        s.held = false;
+        if (isDirty(s)) save(s.path);
+      }
     },
     dispose() {
       for (const s of files.values()) {

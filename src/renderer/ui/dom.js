@@ -51,7 +51,8 @@ const ICONS = {
   download: 'M12 4v12M7 11l5 5 5-5M4 20h16',
   trash: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13',
   edit: 'M4 20h4L19 9l-4-4L4 16zM14 6l4 4',
-  more: 'M5 12h.01M12 12h.01M19 12h.01',
+  // Small rings, not h.01 dots: the stroke-only icon style draws those about 1 px wide.
+  more: 'M6.5 12a1.5 1.5 0 1 1-3 0a1.5 1.5 0 1 1 3 0M13.5 12a1.5 1.5 0 1 1-3 0a1.5 1.5 0 1 1 3 0M20.5 12a1.5 1.5 0 1 1-3 0a1.5 1.5 0 1 1 3 0',
   close: 'M6 6l12 12M18 6L6 18',
   search: 'M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM20 20l-4-4',
   settings: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19 12l2-1-1-3-2 .3-1.5-1.5.3-2-3-1-1 2h-2l-1-2-3 1 .3 2L5.3 7.3 3.3 7l-1 3 2 1v2l-2 1 1 3 2-.3 1.5 1.5-.3 2 3 1 1-2h2l1 2 3-1-.3-2 1.5-1.5 2 .3 1-3-2-1z',

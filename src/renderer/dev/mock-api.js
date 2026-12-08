@@ -212,7 +212,7 @@ export function createMockApi({ latency = 60, compileMs = 350, engineInstalled =
     };
     b.running = false;
     if (fatal) {
-      emit({ type: 'compile', projectId: p.id, state: 'error', phase, buildId: b.buildId, durationMs, counts });
+      emit({ type: 'compile', projectId: p.id, state: 'error', phase, buildId: b.buildId, lastGoodBuildId: b.pdf ? b.buildId : undefined, durationMs, counts });
     } else {
       const title = /\\title\{([^}]*)\}/.exec(main)?.[1] || p.name;
       const body = main.split('\n').filter((l) => l.trim() && !l.trim().startsWith('\\')).slice(0, 30);
@@ -330,11 +330,17 @@ export function createMockApi({ latency = 60, compileMs = 350, engineInstalled =
     compile: {
       run: wrap((id, { full = false } = {}) => { schedule(need(id), { full, immediate: true }); return null; }),
       stop: wrap(() => null),
-      pdf: wrap((id) => { const b = need(id).build; return b.pdf ? b.pdf.slice() : null; }),
+      pdf: wrap((id) => {
+        const b = need(id).build;
+        if (!b.pdf) return null;
+        const bytes = b.pdf.slice();
+        bytes.buildId = b.buildId;
+        return bytes;
+      }),
       status: wrap((id) => {
         const b = need(id).build;
         const { state = 'idle', phase = null, durationMs = null, counts = null } = lastCompile.get(id) || {};
-        return { state, phase, buildId: b.buildId, durationMs, counts };
+        return { state, phase, buildId: b.buildId, lastGoodBuildId: b.pdf ? b.buildId : undefined, durationMs, counts };
       }),
       log: wrap((id) => need(id).build.log),
     },
@@ -388,6 +394,7 @@ export function createMockApi({ latency = 60, compileMs = 350, engineInstalled =
     events: {
       on(fn) { listeners.add(fn); return () => listeners.delete(fn); },
       onConnection(fn) { setTimeout(() => fn(true), 0); return () => {}; },
+      onHello(fn) { setTimeout(() => fn('mock-client'), 0); return () => {}; },
     },
   };
 }

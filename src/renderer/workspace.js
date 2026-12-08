@@ -12,12 +12,15 @@ import { CompileControls, popover, compilePopoverContent, closePopover, engineBa
 import {
   wordCountDialog, SymbolPalette, figureDialog, tableDialog, citeDialog, settingsDialog, shortcutsDialog,
 } from './panels/dialogs.js';
-import { buildOutline, extractLabels, parseBib, wordCount } from './lib/latex.js';
+import { buildOutline, extractLabels, parseBib, wordCount, symbolInsertion } from './lib/latex.js';
 import { reanchor } from './lib/ranges.js';
 import { isChange } from './lib/track.js';
 import { isTextPath, joinPath, baseName, dirName } from './lib/paths.js';
 import { initialCompileState, reduceCompile, errorCount, compileNotice } from './lib/compile-status.js';
 import { createAutosave, reloadIfClean } from './lib/autosave.js';
+import { lastGoodOf, fetchLastGoodPdf } from './lib/build-sync.js';
+import { createRewatcher } from './lib/watch-sync.js';
+import { newComment, sanitizeReview } from './lib/review-items.js';
 import { downloadBlob } from './api/client.js';
 
 const INDEX_EXT = /\.(tex|bib|sty|cls)$/i;
@@ -64,6 +67,7 @@ export class Workspace {
     this.cs = initialCompileState();
     this.logResult = null;
     this.shownBuildId = null;
+    this.changedSinceCompile = false;
     this.index = { labels: [], bib: [], files: [] };
     this.layout = {
       tree: localStorage.getItem('layout.tree') !== '0',
@@ -95,7 +99,7 @@ export class Workspace {
       this.project = list.find((p) => p.id === this.id) || { id: this.id, name: 'Project' };
       this.settings = settings || { mainFile: 'main.tex' };
       this.entries = entries || [];
-      this.review = Array.isArray(comments) ? comments : [];
+      this.review = sanitizeReview(comments);
     } catch (e) {
       clear(root).append(h('div', { class: 'workspace-loading' }, stateView('error', `Could not open the project: ${errorMessage(e)}`,
         h('div', { class: 'form-actions' }, button('Back to projects', () => this.onExit()), button('Retry', () => this.mount(root), { variant: 'primary' })))));
@@ -107,7 +111,9 @@ export class Workspace {
     this.tree.setEntries(this.entries, { mainFile: this.settings.mainFile });
     const offEvents = this.api.events.on((ev) => this.onServerEvent(ev));
     this.disposers.push(offEvents);
-    this.api.projects.watch(this.id).catch(() => {});
+    const watch = () => this.api.projects.watch(this.id).catch(() => {});
+    if (this.api.events.onHello) this.disposers.push(this.api.events.onHello(createRewatcher({ watch, reload: () => this.onFsChange() })));
+    else watch();
     this.disposers.push(() => { this.api.projects.unwatch(this.id).catch(() => {}); });
     const offKey = (e) => this.onKey(e);
     window.addEventListener('keydown', offKey);
@@ -119,7 +125,8 @@ export class Workspace {
     const first = this.entries.find((e) => e.path === this.settings.mainFile) ? this.settings.mainFile : this.entries.find((e) => e.type === 'file' && e.path.endsWith('.tex'))?.path;
     if (first) await this.openFile(first);
     else this.showEditorEmpty();
-    if (this.prefs.autoCompile !== false) this.requestCompile({ full: false });
+    // A full pass on open resolves citations and references the fast pass leaves as [?].
+    if (this.prefs.autoCompile !== false) this.requestCompile({ full: true });
   }
 
   // Returns false, leaving everything in place, when an edit could not be saved; the caller
@@ -180,18 +187,23 @@ export class Workspace {
     if (st && (st.state !== this.cs.state || st.buildId !== this.cs.buildId)) {
       this.onCompileEvent({ type: 'compile', projectId: this.id, ...st }, { load: false });
     }
-    const buildId = st?.buildId ?? null;
-    if (this.pdf.doc && (!buildId || buildId === this.shownBuildId)) return;
+    const good = lastGoodOf(st);
+    if (this.pdf.doc && good && good === this.shownBuildId) return;
     if (!this.pdf.doc) this.pdf.showLoading('Loading PDF');
+    const before = this.shownBuildId;
     try {
-      const [bytes, log] = await Promise.all([this.api.compile.pdf(this.id, buildId ?? undefined), this.api.compile.log(this.id).catch(() => null)]);
+      const [res, log] = await Promise.all([
+        fetchLastGoodPdf((v) => this.api.compile.pdf(this.id, v), st),
+        this.api.compile.log(this.id).catch(() => null),
+      ]);
       if (log) this.setLog(log);
-      if (bytes && bytes.length) {
-        this.shownBuildId = buildId;
+      // A done event loaded a newer build while this was in flight.
+      if (res.bytes && this.shownBuildId === before) {
+        this.shownBuildId = res.buildId;
         // Not awaited: rendering waits for animation frames, which a background tab never gets,
         // and a later resync must not queue behind it.
-        this.pdf.load(bytes).then(() => this.renderBuildNotice());
-      } else if (!this.pdf.doc) {
+        this.pdf.load(res.bytes).then(() => this.renderBuildNotice());
+      } else if (!res.bytes && !this.pdf.doc) {
         this.pdf.showEmpty(this.prefs.autoCompile === false ? 'No PDF yet. Press Recompile to build it.' : 'No PDF yet. The first compile starts automatically.');
       }
       this.renderBuildNotice();
@@ -212,8 +224,17 @@ export class Workspace {
   }
 
   setPrefs(prefs) {
+    this.applyPrefs(prefs);
+  }
+
+  applyPrefs(prefs) {
+    const wasOff = this.prefs.autoCompile === false;
     this.prefs = prefs;
     this.editor.setPrefs(prefs);
+    // The server does not compile edits saved while auto compile was off; catch up now.
+    if (wasOff && prefs.autoCompile !== false && this.changedSinceCompile) {
+      this.saveAll().then(() => this.requestCompile({ full: false }));
+    }
   }
 
   // ---------- server events ----------
@@ -227,7 +248,7 @@ export class Workspace {
       return;
     }
     if (ev.projectId && ev.projectId !== this.id) return;
-    if (ev.type === 'fs') this.onFsChange();
+    if (ev.type === 'fs') { this.changedSinceCompile = true; this.onFsChange(); }
     else if (ev.type === 'compile') this.onCompileEvent(ev);
   }
 
@@ -235,6 +256,8 @@ export class Workspace {
     const wasRunning = this.cs.state === 'running';
     this.cs = reduceCompile(this.cs, ev);
     const running = this.cs.state === 'running';
+    // A started compile reads the disk as it is now.
+    if (running) this.changedSinceCompile = false;
     if (running && !wasRunning) {
       this.runStart = Date.now();
       clearInterval(this.ticker);
@@ -256,11 +279,15 @@ export class Workspace {
     if (log) this.setLog(log, ev);
     // Shown before the new PDF is drawn so errors are not delayed by rendering.
     if (this.pdf.doc) this.renderBuildNotice();
-    if (ev.state === 'done' && ev.buildId && ev.buildId !== this.shownBuildId) {
-      this.shownBuildId = ev.buildId;
+    // A failed build keeps the last good PDF; load it if this tab has not shown it yet.
+    const target = ev.state === 'done' ? ev.buildId : ev.lastGoodBuildId;
+    if (target && target !== this.shownBuildId) {
+      const prev = this.shownBuildId;
+      this.shownBuildId = target;
       try {
-        const bytes = await this.api.compile.pdf(this.id, ev.buildId);
-        if (bytes && bytes.length && this.shownBuildId === ev.buildId) await this.pdf.load(bytes);
+        const bytes = await this.api.compile.pdf(this.id, target);
+        if (!bytes?.length) { if (this.shownBuildId === target) this.shownBuildId = prev; }
+        else if (this.shownBuildId === target) await this.pdf.load(bytes);
       } catch (e) {
         if (!this.pdf.doc) this.pdf.showError(`Could not load the PDF: ${errorMessage(e)}`);
       }
@@ -837,6 +864,7 @@ export class Workspace {
 
   onDocChange(file, state) {
     this.texts[file] = state.doc.toString();
+    this.changedSinceCompile = true;
     if (INDEX_EXT.test(file)) this.reindex();
     if (this.applyingExternal) return;
     this.saver.touch(file);
@@ -901,17 +929,18 @@ export class Workspace {
       toastError('Could not move', { message: 'Some edits are not saved yet. Try again once they are.' });
       return;
     }
+    // Edits typed while the request is in flight wait here and are saved under the new path.
+    this.saver.hold(from);
+    const remap = (p) => (p === from ? to : p.startsWith(`${from}/`) ? to + p.slice(from.length) : p);
     try {
       await this.api.files.rename(this.id, from, to);
+      for (const p of [...this.tabs]) if (remap(p) !== p) this.editor.rename(p, remap(p));
+      this.saver.rename(from, to);
     } catch (e) {
       toastError('Could not move', e);
       return;
-    }
-    const remap = (p) => (p === from ? to : p.startsWith(`${from}/`) ? to + p.slice(from.length) : p);
-    for (const p of [...this.tabs]) {
-      if (remap(p) === p) continue;
-      this.editor.rename(p, remap(p));
-      this.saver.rename(p, remap(p));
+    } finally {
+      this.saver.release(from);
     }
     this.tabs = this.tabs.map(remap);
     if (this.active) this.active = remap(this.active);
@@ -1144,14 +1173,14 @@ export class Workspace {
 
   async persistReview() {
     try {
-      await this.api.comments.save(this.id, this.review);
+      await this.api.comments.save(this.id, sanitizeReview(this.review));
     } catch (e) {
       toastError('Could not save comments', e);
     }
   }
 
   addComment({ file, from, to, quote, text }) {
-    const item = { id: randomId(), file, from, to, quote, text, author: this.author(), createdAt: new Date().toISOString(), resolved: false, replies: [] };
+    const item = newComment({ id: randomId(), file, from, to, quote, text, author: this.author() });
     this.setFileItems(file, [...this.itemsOf(file), item]);
   }
 
@@ -1206,7 +1235,7 @@ export class Workspace {
   togglePalette() {
     this.layout.palette = !this.layout.palette;
     if (this.layout.palette) {
-      this.palette ||= new SymbolPalette({ onInsert: (t) => this.editor.insert(t), onClose: () => this.togglePalette() });
+      this.palette ||= new SymbolPalette({ onInsert: (cmd) => this.insertSymbol(cmd), onClose: () => this.togglePalette() });
       clear(this.paletteHost).append(this.palette.el);
       this.paletteHost.hidden = false;
       this.palette.search.focus();
@@ -1214,6 +1243,12 @@ export class Workspace {
       this.paletteHost.hidden = true;
       this.editor.focus();
     }
+  }
+
+  insertSymbol(cmd) {
+    const state = this.active && !this.binaryView ? this.editor.stateOf(this.active) : null;
+    if (!state) { toast('Open a .tex file first.', 'info'); return; }
+    this.editor.insert(symbolInsertion(cmd, state.doc.toString(), state.selection.main.from));
   }
 
   insertFigure() {
@@ -1249,8 +1284,7 @@ export class Workspace {
 
   async updatePrefs(partial) {
     try {
-      this.prefs = await this.onPrefs(partial);
-      this.editor.setPrefs(this.prefs);
+      this.applyPrefs(await this.onPrefs(partial));
       if ('pdfDarkMode' in partial) this.pdf.setInvert(!!this.prefs.pdfDarkMode);
       this.renderTopState();
     } catch (e) {

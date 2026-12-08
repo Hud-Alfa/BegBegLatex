@@ -163,6 +163,34 @@ describe('createHttpApi', () => {
   });
 });
 
+describe('build-aware PDF and hello', () => {
+  it('reads X-BegBeg-Build from the PDF response', async () => {
+    const fetchImpl = vi.fn(async () => res(200, new Uint8Array([37, 80]), { 'content-type': 'application/pdf', 'X-BegBeg-Build': 'b8' }));
+    const api = createHttpApi({ fetchImpl, getToken: () => 'tok' });
+    const bytes = await api.compile.pdf('p1');
+    expect([...bytes]).toEqual([37, 80]);
+    expect(bytes.buildId).toBe('b8');
+  });
+
+  it('reports each hello so the workspace can re-watch with the new client id', async () => {
+    const enc = new TextEncoder();
+    let push;
+    const body = new ReadableStream({ start(c) { push = c; } });
+    const fetchImpl = vi.fn(async (u, init) => (u === '/api/events'
+      ? new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      : res(204, null)));
+    const api = createHttpApi({ fetchImpl, getToken: () => 'tok' });
+    const ids = [];
+    const off = api.events.onHello((id) => ids.push(id));
+    push.enqueue(enc.encode('event: hello\nid: c1\ndata: {"type":"hello","clientId":"c1"}\n\n'));
+    await vi.waitFor(() => expect(ids).toEqual(['c1']));
+    await api.projects.watch('p1');
+    const watchCall = fetchImpl.mock.calls.find(([u]) => u.endsWith('/watch'));
+    expect(Object.values(watchCall[1].headers)).toContain('c1');
+    off();
+  });
+});
+
 describe('isTextResponse', () => {
   it('trusts text content types and falls back to the extension', () => {
     expect(isTextResponse('text/plain; charset=utf-8', 'x.png')).toBe(true);

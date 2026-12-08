@@ -72,6 +72,7 @@ export function createHttpApi({ fetchImpl, base = '', getToken = () => '', onUna
   // One shared stream; panels subscribe and unsubscribe without reconnecting.
   const listeners = new Set();
   const connListeners = new Set();
+  const helloListeners = new Set();
   let stream = null;
   let connected = null;
   let clientId = '';
@@ -84,13 +85,13 @@ export function createHttpApi({ fetchImpl, base = '', getToken = () => '', onUna
       fetchImpl: doFetch,
       headers: authHeaders,
       onMessage: (ev) => { for (const fn of [...listeners]) fn(ev); },
-      onHello: (id) => { clientId = id; },
+      onHello: (id) => { clientId = id; for (const fn of [...helloListeners]) fn(id); },
       onStatus: (up) => { connected = up; for (const fn of [...connListeners]) fn(up); },
       onUnauthorized,
     });
   }
   function maybeClose() {
-    if (stream && !listeners.size && !connListeners.size) { stream.close(); stream = null; connected = null; clientId = ''; }
+    if (stream && !listeners.size && !connListeners.size && !helloListeners.size) { stream.close(); stream = null; connected = null; clientId = ''; }
   }
 
   return {
@@ -145,7 +146,13 @@ export function createHttpApi({ fetchImpl, base = '', getToken = () => '', onUna
       run: (id, { full = false } = {}) => post(`${P(id)}/compile`, { full }, { as: 'none' }),
       stop: (id) => post(`${P(id)}/compile/stop`, {}, { as: 'none' }),
       status: (id) => get(`${P(id)}/status`),
-      pdf: (id, buildId) => orNullOn404(get(`${P(id)}/pdf`, { params: { v: buildId }, as: 'bytes' })),
+      // Bytes carry .buildId from X-BegBeg-Build when the server sends it. With buildId, a 404
+      // means that build is no longer retained.
+      pdf: (id, buildId) => orNullOn404(get(`${P(id)}/pdf`, { params: { v: buildId }, as: 'response' }).then(async (res) => {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        bytes.buildId = res.headers.get('X-BegBeg-Build') || null;
+        return bytes;
+      })),
       log: (id) => orNullOn404(get(`${P(id)}/log`)),
     },
     synctex: {
@@ -183,6 +190,13 @@ export function createHttpApi({ fetchImpl, base = '', getToken = () => '', onUna
         ensureStream();
         if (connected !== null) queueMicrotask(() => { if (connListeners.has(fn)) fn(connected); });
         return () => { connListeners.delete(fn); maybeClose(); };
+      },
+      // fn(clientId) after every (re)connect's hello; a late subscriber gets the current ID.
+      onHello(fn) {
+        helloListeners.add(fn);
+        ensureStream();
+        if (clientId) { const id = clientId; queueMicrotask(() => { if (helloListeners.has(fn)) fn(id); }); }
+        return () => { helloListeners.delete(fn); maybeClose(); };
       },
     },
   };
