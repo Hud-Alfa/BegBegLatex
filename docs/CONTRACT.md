@@ -49,7 +49,8 @@ POST /api/projects {name,template}     # templates: blank, article, report, beam
 POST /api/projects/{id}/rename {name} | /duplicate | DELETE /api/projects/{id} (to OS trash where possible, else .begbeg-trash)
 POST /api/projects/open-folder {path}  # register an existing folder (UI asks for path; no native dialog)
 POST /api/projects/import (multipart zip, zip-slip safe) | GET /api/projects/{id}/export (zip, excludes .begbeg)
-GET/PUT /api/projects/{id}/settings    # {mainFile, engine, compiler, stopOnFirstError, shellEscape, draft, focusMode}
+GET/PUT /api/projects/{id}/settings    # {mainFile, engine, compiler, stopOnFirstError, shellEscape, draft, focusMode, focusFile, bibcmd}
+POST /api/projects/{id}/watch | /unwatch  # UI calls on open/close; enables the polling watcher
 GET  /api/projects/{id}/tree           -> [{path,type,size,mtime}]
 GET  /api/projects/{id}/file?path=     # raw bytes with content-type; text files utf-8
 PUT  /api/projects/{id}/file?path=     # body = content (text or binary); triggers scheduler
@@ -66,6 +67,15 @@ GET/PUT /api/projects/{id}/comments    # [{id,type:'comment'|'change',file,from,
 GET  /api/projects/{id}/git/status|log ; POST .../git/init|commit {message}|remote {url}|push|pull   # system git, GIT_TERMINAL_PROMPT=0
 GET  /api/events                        # SSE: {type:'compile', projectId, state:'queued'|'running'|'done'|'error', phase, buildId, durationMs, counts} | {type:'fs', projectId, paths} | {type:'engine', state, progress}
 ```
+
+## Response shapes the UI relies on
+- Errors: `{code, message}` (UI also accepts `{error:{code,message}}`).
+- Compile event: `{type:'compile', projectId, state, phase:'fast'|'full', buildId, durationMs, counts:{errors, warnings}}`.
+- Engine event: `{type:'engine', state:'downloading'|'verifying'|'ready'|'error', progress:0..1, message?}`.
+- Info: `{version, os, arch, git, engines:{tectonic:{installed, version}, latexmk:{found, path}}}`.
+- Git: status `{isRepo, branch, remote, files:[{path,status}]}`, log `[{hash,message,author,date}]`, actions `{output}`.
+- History: list `[{id, createdAt, label?, auto?}]`, snapshot `{files:{path:text}}`.
+- SyncTeX: forward `{page, x, y, w, h}` (points, top-left origin, y = baseline), inverse `{file, line, column?}`.
 
 ## Security baseline
 Bind 127.0.0.1 only. Random 256-bit session token required on every API call; Host and Origin checks (DNS rebinding / CSRF). No CORS. Child processes with argument arrays only, never a shell. Shell escape off by default. Strict CSP on the UI (no remote scripts). Git credentials never read or stored. Tectonic download over HTTPS with hash check.
