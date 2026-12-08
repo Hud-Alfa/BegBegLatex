@@ -17,4 +17,14 @@ type components struct {
 	History   history.Store
 	Comments  comments.Store
 	Git       git.Client
+
+	stopAuto func()
+}
+
+// Close stops compiles first, so the last compile event still reaches the snapshot loop.
+func (c *components) Close() {
+	c.Scheduler.Close()
+	if c.stopAuto != nil {
+		c.stopAuto()
+	}
 }

@@ -102,12 +102,16 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	defer s.d.Bus.Unsubscribe(ch)
 	s.addClient(1)
 	defer s.addClient(-1)
+	cid := s.connectClient(r.Header.Get("Last-Event-ID"))
+	defer s.disconnectClient(cid)
 
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	if _, err := fmt.Fprint(w, "retry: 2000\n: connected\n\n"); err != nil {
+	// A named event: EventSource.onmessage does not see it, and its id comes back as
+	// Last-Event-ID on reconnect.
+	if _, err := fmt.Fprintf(w, "retry: 2000\nid: %s\nevent: hello\ndata: {\"clientId\":%q}\n\n", cid, cid); err != nil {
 		return
 	}
 	if rc.Flush() != nil {

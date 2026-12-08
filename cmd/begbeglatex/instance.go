@@ -1,7 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"strconv"
@@ -19,6 +23,15 @@ type instance struct {
 	PID   int    `json:"pid"`
 }
 
+// Lock timing. A starting instance creates the lock before it serves HTTP, so a lock that
+// does not answer yet is only treated as stale once it is older than lockStartGrace.
+const (
+	lockProbeTimeout = 2 * time.Second
+	lockStartGrace   = 15 * time.Second
+	lockRetryEvery   = 200 * time.Millisecond
+	lockAcquireLimit = 30 * time.Second
+)
+
 func readInstance(path string) (instance, bool) {
 	var i instance
 	found, err := fsutil.ReadJSON(path, &i)
@@ -35,7 +48,7 @@ func liveInstance(path string) (instance, bool) {
 	if !ok {
 		return instance{}, false
 	}
-	return i, i.answers(2 * time.Second)
+	return i, i.answers(lockProbeTimeout)
 }
 
 func (i instance) answers(timeout time.Duration) bool {
@@ -53,12 +66,72 @@ func (i instance) answers(timeout time.Duration) bool {
 	return resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&info) == nil
 }
 
-func (i instance) write(path string) error {
+// acquire takes the lock at path for i. If another instance holds it and answers, acquire
+// returns that instance with ok=false; it gives up after wait. Creation is O_EXCL, so of
+// two instances started at once exactly one wins; the other waits for the winner to answer
+// and then defers to it.
+func (i instance) acquire(path string, wait time.Duration) (other instance, ok bool, err error) {
 	data, err := json.Marshal(i)
 	if err != nil {
-		return err
+		return instance{}, false, err
 	}
-	return fsutil.WriteFileAtomic(path, data, 0o600)
+	deadline := time.Now().Add(wait)
+	for {
+		created, err := createExclusive(path, data)
+		if err != nil {
+			return instance{}, false, err
+		}
+		if created {
+			return instance{}, true, nil
+		}
+		raw, _ := os.ReadFile(path)
+		if cur, ok := liveInstance(path); ok {
+			return cur, false, nil
+		}
+		st, err := os.Stat(path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			continue // released meanwhile
+		case err != nil:
+			return instance{}, false, err
+		case time.Since(st.ModTime()) > lockStartGrace:
+			removeIfUnchanged(path, raw)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return instance{}, false, fmt.Errorf("lock file %s is held by an instance that does not answer", path)
+		}
+		time.Sleep(lockRetryEvery)
+	}
+}
+
+func createExclusive(path string, data []byte) (bool, error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, fs.ErrExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	_, werr := f.Write(data)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		os.Remove(path)
+		return false, werr
+	}
+	return true, nil
+}
+
+// removeIfUnchanged deletes a stale lock only if it still holds what was judged stale, so a
+// lock another starter has just created in its place survives. A narrow race remains between
+// the re-read and the remove; a second instance it lets through is harmless beyond the
+// duplicate window.
+func removeIfUnchanged(path string, stale []byte) {
+	if cur, err := os.ReadFile(path); err == nil && bytes.Equal(cur, stale) {
+		os.Remove(path)
+	}
 }
 
 // remove deletes the lock file unless a newer instance has replaced it meanwhile.

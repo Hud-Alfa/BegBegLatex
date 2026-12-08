@@ -2,7 +2,9 @@ package project
 
 import (
 	"io/fs"
+	"path"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/begbeglatex/begbeglatex/internal/events"
@@ -96,8 +98,14 @@ func (s *store) poll(id, root string, stop <-chan struct{}, prev map[string]file
 		}
 		prev = cur
 		external := changed[:0]
+		var job string
+		if len(changed) > 0 {
+			if st, err := s.Settings(id); err == nil {
+				job = strings.TrimSuffix(st.MainFile, path.Ext(st.MainFile))
+			}
+		}
 		for _, p := range changed {
-			if !s.isSelf(id, p) {
+			if !s.isSelf(id, p) && !isBuildOutput(p, job) {
 				external = append(external, p)
 			}
 		}
@@ -115,4 +123,28 @@ func (s *store) poll(id, root string, stop <-chan struct{}, prev map[string]file
 		}
 		s.onChange(id)
 	}
+}
+
+// buildExts are outputs a LaTeX run may leave next to the main file. The build normally goes
+// to .begbeg/build, but packages that write their own files, or a latexmk run outside the
+// app, put them in the project; reacting to them would recompile forever.
+var buildExts = []string{
+	".aux", ".log", ".pdf", ".synctex", ".synctex.gz", ".fls", ".fdb_latexmk", ".out", ".toc",
+	".lof", ".lot", ".blg", ".bcf", ".run.xml", ".xdv", ".nav", ".snm", ".vrb", ".idx", ".ilg", ".ind",
+}
+
+// isBuildOutput reports whether rel is a compiler output of job (the main file without its
+// extension, project-relative). Wrapper mains and their outputs carry fsutil.TempPrefix and
+// are already left out of scans.
+func isBuildOutput(rel, job string) bool {
+	if job == "" || !strings.HasPrefix(rel, job+".") {
+		return false
+	}
+	ext := rel[len(job):]
+	for _, e := range buildExts {
+		if strings.EqualFold(ext, e) {
+			return true
+		}
+	}
+	return false
 }

@@ -11,54 +11,6 @@ import (
 	"github.com/begbeglatex/begbeglatex/internal/git"
 )
 
-func (s *Server) watch(w http.ResponseWriter, r *http.Request) error {
-	id, err := projectID(r)
-	if err != nil {
-		return err
-	}
-	if err := s.d.Projects.Watch(id); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	s.watched[id]++
-	s.mu.Unlock()
-	w.WriteHeader(http.StatusNoContent)
-	return nil
-}
-
-// unwatch is tolerant of extra calls: a tab may unwatch after the project was deleted.
-func (s *Server) unwatch(w http.ResponseWriter, r *http.Request) error {
-	id, err := projectID(r)
-	if err != nil {
-		return err
-	}
-	s.mu.Lock()
-	held := s.watched[id] > 0
-	if held {
-		s.watched[id]--
-		if s.watched[id] == 0 {
-			delete(s.watched, id)
-		}
-	}
-	s.mu.Unlock()
-	if held {
-		s.d.Projects.Unwatch(id)
-	}
-	w.WriteHeader(http.StatusNoContent)
-	return nil
-}
-
-// dropWatch releases every watch held on a removed project.
-func (s *Server) dropWatch(id string) {
-	s.mu.Lock()
-	n := s.watched[id]
-	delete(s.watched, id)
-	s.mu.Unlock()
-	for range n {
-		s.d.Projects.Unwatch(id)
-	}
-}
-
 // snapID validates the {snap} path segment like projectID does for {id}.
 func snapID(r *http.Request) (string, error) {
 	id := r.PathValue("snap")

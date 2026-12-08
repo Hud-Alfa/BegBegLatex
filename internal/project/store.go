@@ -556,6 +556,9 @@ func (s *store) PutSettings(id string, st Settings) (Settings, error) {
 		return Settings{}, fmt.Errorf("%w: mainFile: %v", ErrInvalid, err)
 	}
 	st.MainFile = main
+	if st.FocusFile, err = paths.Clean(st.FocusFile, true); err != nil {
+		return Settings{}, fmt.Errorf("%w: focusFile: %v", ErrInvalid, err)
+	}
 	if st.Engine == "" {
 		st.Engine = EngineAuto
 	}

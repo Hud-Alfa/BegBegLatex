@@ -365,6 +365,10 @@ func TestWatcherReportsExternalChangesOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(p.Path, paths.Reserved, "build.log"), []byte("x"), 0o644)
+	// Compiler leftovers: the wrapper main and outputs named after the main file.
+	for _, name := range []string{".~begbeg-main.tex", "main.aux", "main.synctex.gz", "main.pdf"} {
+		os.WriteFile(filepath.Join(p.Path, name), []byte("x"), 0o644)
+	}
 	time.Sleep(150 * time.Millisecond)
 	select {
 	case e := <-sub:

@@ -22,6 +22,9 @@ import (
 // TokenHeader carries the session token for clients that do not use the cookie.
 const TokenHeader = "X-BegBeg-Token"
 
+// ClientHeader names the SSE client (the ID of its hello event) a watch belongs to.
+const ClientHeader = "X-BegBeg-Client"
+
 // Body limits.
 const (
 	maxJSON     = 1 << 20
@@ -70,7 +73,14 @@ type Server struct {
 
 	mu      sync.Mutex
 	clients int
-	watched map[string]int
+	// watched counts watches by owner (an SSE client ID, or "" for requests that name none)
+	// and project.
+	watched  map[string]map[string]int
+	streams  map[string]int         // open SSE streams per client ID
+	releases map[string]*time.Timer // pending releases of disconnected owners
+	// watchGrace is how long a disconnected client keeps its watches, so an EventSource
+	// reconnect or a page reload does not drop them.
+	watchGrace time.Duration
 }
 
 // New builds the server. The Host and Origin allowlists are derived from d.Port.
@@ -86,7 +96,10 @@ func New(d Deps) *Server {
 		// Cookies are not isolated by port, so a fixed name would let two instances clobber each other.
 		cookieName: "begbeg_t_" + port,
 		done:       make(chan struct{}),
-		watched:    map[string]int{},
+		watched:    map[string]map[string]int{},
+		streams:    map[string]int{},
+		releases:   map[string]*time.Timer{},
+		watchGrace: 10 * time.Second,
 	}
 	if s.d.Log == nil {
 		s.d.Log = slog.New(slog.DiscardHandler)

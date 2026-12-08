@@ -6,7 +6,10 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"slices"
 
+	"github.com/begbeglatex/begbeglatex/internal/compile"
+	"github.com/begbeglatex/begbeglatex/internal/git"
 	"github.com/begbeglatex/begbeglatex/internal/paths"
 	"github.com/begbeglatex/begbeglatex/internal/prefs"
 	"github.com/begbeglatex/begbeglatex/internal/project"
@@ -33,11 +36,27 @@ func errConflict(code, msg string) error {
 func classify(err error) *apiError {
 	var ae *apiError
 	var tooBig *http.MaxBytesError
+	var gitErr *git.Error
 	switch {
 	case errors.As(err, &ae):
 		return ae
 	case errors.As(err, &tooBig):
 		return &apiError{http.StatusRequestEntityTooLarge, "too_large", "request body is too large"}
+	// Git and SyncTeX come before the generic cases: ErrNotRepo also wraps project.ErrInvalid.
+	case errors.Is(err, git.ErrUnavailable):
+		return &apiError{http.StatusServiceUnavailable, "git_unavailable", err.Error()}
+	case errors.Is(err, git.ErrNotRepo):
+		return &apiError{http.StatusConflict, "not_a_repo", err.Error()}
+	case errors.As(err, &gitErr):
+		// Remote operations fail on the far side (network, auth, rejected push); the rest
+		// fail on what the user asked for.
+		status := http.StatusBadRequest
+		if len(gitErr.Args) > 0 && slices.Contains([]string{"push", "pull", "fetch", "ls-remote"}, gitErr.Args[0]) {
+			status = http.StatusBadGateway
+		}
+		return &apiError{status, "git_failed", gitErr.Error()}
+	case errors.Is(err, compile.ErrNoSyncTeX), errors.Is(err, compile.ErrNoMatch):
+		return &apiError{http.StatusNotFound, "no_synctex", err.Error()}
 	case errors.Is(err, paths.ErrUnsafe), errors.Is(err, project.ErrInvalid), errors.Is(err, prefs.ErrInvalid):
 		return &apiError{http.StatusBadRequest, "bad_request", err.Error()}
 	case errors.Is(err, project.ErrNotFound), errors.Is(err, fs.ErrNotExist):

@@ -265,10 +265,14 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	prevFocus := st.FocusFile
 	if err := decodeJSON(w, r, &st, maxJSON); err != nil {
 		return err
 	}
 	if st.MainFile, err = cleanPath(st.MainFile, false); err != nil {
+		return err
+	}
+	if st.FocusFile, err = cleanPath(st.FocusFile, true); err != nil {
 		return err
 	}
 	switch st.Engine {
@@ -279,6 +283,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) error {
 	st, err = s.d.Projects.PutSettings(id, st)
 	if err != nil {
 		return err
+	}
+	if st.FocusFile != prevFocus {
+		s.d.Scheduler.SetFocusFile(id, st.FocusFile)
 	}
 	s.d.Scheduler.Notify(id)
 	writeJSON(w, http.StatusOK, st)

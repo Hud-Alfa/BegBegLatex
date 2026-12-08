@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -409,6 +410,9 @@ func TestSSEDeliversEvents(t *testing.T) {
 			if err := json.Unmarshal([]byte(data), &got); err != nil {
 				t.Fatal(err)
 			}
+			if got.Type == "" {
+				continue // the hello event
+			}
 			break
 		}
 	}
@@ -623,5 +627,109 @@ func TestGitRemoteRejectsOptionsAndExt(t *testing.T) {
 	}
 	if err := checkRemoteURL("git@github.com:user/repo.git"); err != nil {
 		t.Errorf("ssh remote refused: %v", err)
+	}
+}
+
+// openStream connects to /api/events and returns the client ID from the hello event.
+func openStream(t *testing.T, ts *httptest.Server, lastID string) (string, func()) {
+	t.Helper()
+	req, _ := http.NewRequest("GET", ts.URL+"/api/events", nil)
+	req.Host = testHost
+	req.Header.Set(TokenHeader, testToken)
+	if lastID != "" {
+		req.Header.Set("Last-Event-ID", lastID)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	resp, err := http.DefaultClient.Do(req.WithContext(ctx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := bufio.NewScanner(resp.Body)
+	for sc.Scan() {
+		if id, ok := strings.CutPrefix(sc.Text(), "id: "); ok {
+			return id, func() { cancel(); resp.Body.Close() }
+		}
+	}
+	t.Fatal("no hello event")
+	return "", nil
+}
+
+func (e *env) watches() int {
+	e.store.mu.Lock()
+	defer e.store.mu.Unlock()
+	return e.store.watches
+}
+
+func TestWatchesReleasedWhenClientLeaves(t *testing.T) {
+	e := newEnv(t, nil)
+	e.srv.watchGrace = 50 * time.Millisecond
+	ts := httptest.NewServer(e.srv.Handler())
+	defer ts.Close()
+
+	a, closeA := openStream(t, ts, "")
+	b, closeB := openStream(t, ts, "")
+	if a == b {
+		t.Fatal("two streams share a client ID")
+	}
+	watchAs := func(client string) {
+		r := apiReq("POST", "/api/projects/p1/watch", nil)
+		if client != "" {
+			r.Header.Set(ClientHeader, client)
+		}
+		if w := e.do(r); w.Code != http.StatusNoContent {
+			t.Fatalf("watch: %d", w.Code)
+		}
+	}
+	watchAs(a)
+	watchAs(b)
+	watchAs("") // a UI that does not send its client ID
+
+	closeA()
+	waitFor(t, func() bool { return e.watches() == 2 })
+
+	// A reconnect within the grace period keeps the client's watches.
+	closeB()
+	b2, closeB2 := openStream(t, ts, b)
+	if b2 != b {
+		t.Fatalf("reconnect got a new ID %q, want %q", b2, b)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if e.watches() != 2 {
+		t.Fatalf("after reconnect: watches = %d, want 2", e.watches())
+	}
+
+	// The last stream gone releases the rest, including watches without a client ID.
+	closeB2()
+	waitFor(t, func() bool { return e.watches() == 0 })
+	// A late unwatch from the closed tab must not go negative.
+	r := apiReq("POST", "/api/projects/p1/unwatch", nil)
+	r.Header.Set(ClientHeader, a)
+	e.do(r)
+	if e.watches() != 0 {
+		t.Fatalf("late unwatch: watches = %d", e.watches())
+	}
+}
+
+func TestErrorMapping(t *testing.T) {
+	cases := []struct {
+		err    error
+		status int
+		code   string
+	}{
+		{git.ErrUnavailable, http.StatusServiceUnavailable, "git_unavailable"},
+		{fmt.Errorf("%w: %w", project.ErrInvalid, git.ErrNotRepo), http.StatusConflict, "not_a_repo"},
+		{&git.Error{Args: []string{"push"}, Output: "fatal: could not read from https://***@host/r.git", Err: errors.New("exit status 128")}, http.StatusBadGateway, "git_failed"},
+		{&git.Error{Args: []string{"commit", "-m", "x"}, Output: "nothing to commit", Err: errors.New("exit status 1")}, http.StatusBadRequest, "git_failed"},
+		{compile.ErrNoSyncTeX, http.StatusNotFound, "no_synctex"},
+		{compile.ErrNoMatch, http.StatusNotFound, "no_synctex"},
+	}
+	for _, c := range cases {
+		got := classify(fmt.Errorf("wrapped: %w", c.err))
+		if got.status != c.status || got.code != c.code {
+			t.Errorf("%v: %d %s, want %d %s", c.err, got.status, got.code, c.status, c.code)
+		}
+	}
+	if got := classify(&git.Error{Args: []string{"push"}, Output: "remote said no"}); !strings.Contains(got.message, "remote said no") {
+		t.Errorf("git output not passed on: %q", got.message)
 	}
 }

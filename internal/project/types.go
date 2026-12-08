@@ -47,6 +47,8 @@ type Settings struct {
 	ShellEscape      bool   `json:"shellEscape"`
 	Draft            bool   `json:"draft"`
 	FocusMode        bool   `json:"focusMode"`
+	// FocusFile is the project-relative file focus mode compiles; "" until the UI sets it.
+	FocusFile string `json:"focusFile"`
 	// Bibcmd is auto, bibtex, biber or none; used by latexmk only.
 	Bibcmd string `json:"bibcmd"`
 }

@@ -78,16 +78,6 @@ func run(args []string) error {
 	defer logw.Close()
 	logger := slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, logw), nil))
 
-	lockPath := filepath.Join(appData, "instance.json")
-	if inst, ok := liveInstance(lockPath); ok {
-		url := inst.url()
-		fmt.Println("BegBegLatex is already running:", url)
-		if !*noBrowser {
-			return openBrowser(url)
-		}
-		return nil
-	}
-
 	token, err := newToken()
 	if err != nil {
 		return err
@@ -96,15 +86,24 @@ func run(args []string) error {
 	if *listen != "" {
 		addr = *listen
 	}
+	lockPath := filepath.Join(appData, "instance.json")
+	// Fast path, before binding a port: a running instance only needs to be focused.
+	if inst, ok := liveInstance(lockPath); ok {
+		return focusRunning(inst, *noBrowser)
+	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
 	inst := instance{Port: port, Token: token, PID: os.Getpid()}
-	if err := inst.write(lockPath); err != nil {
+	other, ok, err := inst.acquire(lockPath, lockAcquireLimit)
+	if err != nil || !ok {
 		ln.Close()
-		return fmt.Errorf("instance file: %w", err)
+		if err != nil {
+			return fmt.Errorf("instance lock: %w", err)
+		}
+		return focusRunning(other, *noBrowser)
 	}
 	defer inst.remove(lockPath)
 
@@ -113,12 +112,12 @@ func run(args []string) error {
 		logger.Warn("prefs unreadable, using defaults", "err", err)
 	}
 	bus := &events.Bus{}
-	app, err := wire(projectsDir, appData, bus, prefsHolder.Get)
+	app, err := wire(projectsDir, appData, bus, prefsHolder.Get, logger)
 	if err != nil {
 		ln.Close()
 		return err
 	}
-	defer app.Scheduler.Close()
+	defer app.Close()
 
 	quit := make(chan struct{}, 1)
 	requestQuit := func() {
@@ -186,6 +185,15 @@ func run(args []string) error {
 		logger.Warn("shutdown", "err", err)
 	}
 	return nil
+}
+
+func focusRunning(inst instance, noBrowser bool) error {
+	url := inst.url()
+	fmt.Println("BegBegLatex is already running:", url)
+	if noBrowser {
+		return nil
+	}
+	return openBrowser(url)
 }
 
 func newToken() (string, error) {

@@ -118,7 +118,7 @@ func TestE2ETectonic(t *testing.T) {
 func copyTemplate(t *testing.T, dst string) {
 	t.Helper()
 	var src string
-	for _, c := range []string{"../project/templates/article", "../../src/main/templates/article"} {
+	for _, c := range []string{"../project/templates/article"} {
 		if _, err := os.Stat(filepath.Join(c, "main.tex")); err == nil {
 			src = c
 			break

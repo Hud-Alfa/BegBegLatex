@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -8,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -111,18 +114,18 @@ func TestLiveInstance(t *testing.T) {
 	if _, ok := liveInstance(lock); ok {
 		t.Fatal("missing lock file reported live")
 	}
-	(instance{Port: port, Token: "stale"}).write(lock)
+	writeLock(t, lock, instance{Port: port, Token: "stale"})
 	if _, ok := liveInstance(lock); ok {
 		t.Fatal("instance with a wrong token reported live")
 	}
 	inst := instance{Port: port, Token: token}
-	inst.write(lock)
+	writeLock(t, lock, inst)
 	got, ok := liveInstance(lock)
 	if !ok || got.Token != token || !strings.HasSuffix(got.url(), "/?t="+token) {
 		t.Fatalf("live instance = %+v, %v", got, ok)
 	}
 
-	(instance{Port: port, Token: "newer"}).write(lock)
+	writeLock(t, lock, instance{Port: port, Token: "newer"})
 	inst.remove(lock)
 	if _, err := os.Stat(lock); err != nil {
 		t.Fatal("removed a lock file owned by another instance")
@@ -130,5 +133,65 @@ func TestLiveInstance(t *testing.T) {
 	(instance{Port: port, Token: "newer"}).remove(lock)
 	if _, err := os.Stat(lock); !os.IsNotExist(err) {
 		t.Fatal("own lock file not removed")
+	}
+}
+
+func writeLock(t *testing.T, path string, i instance) {
+	t.Helper()
+	data, _ := json.Marshal(i)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAcquireIsExclusive(t *testing.T) {
+	lock := filepath.Join(t.TempDir(), "instance.json")
+	const n = 8
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	for k := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Nobody serves port 1, so losers wait out their short limit and give up.
+			i := instance{Port: 1, Token: fmt.Sprint("tok", k)}
+			if _, ok, _ := i.acquire(lock, 300*time.Millisecond); ok {
+				wins.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if wins.Load() != 1 {
+		t.Fatalf("%d instances acquired the lock, want 1", wins.Load())
+	}
+}
+
+func TestAcquireTakesOverStaleLock(t *testing.T) {
+	lock := filepath.Join(t.TempDir(), "instance.json")
+	writeLock(t, lock, instance{Port: 1, Token: "dead"})
+	old := time.Now().Add(-time.Hour)
+	os.Chtimes(lock, old, old)
+
+	me := instance{Port: 2, Token: "me"}
+	if _, ok, err := me.acquire(lock, time.Second); err != nil || !ok {
+		t.Fatalf("acquire over a stale lock: ok=%v err=%v", ok, err)
+	}
+	if cur, _ := readInstance(lock); cur.Token != "me" {
+		t.Fatalf("lock holds %+v", cur)
+	}
+}
+
+func TestAcquireDefersToLiveInstance(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"version":"dev"}`))
+	}))
+	defer ts.Close()
+	port := ts.Listener.Addr().(*net.TCPAddr).Port
+	lock := filepath.Join(t.TempDir(), "instance.json")
+	writeLock(t, lock, instance{Port: port, Token: "running"})
+
+	other, ok, err := (instance{Port: 2, Token: "me"}).acquire(lock, time.Second)
+	if err != nil || ok || other.Token != "running" {
+		t.Fatalf("acquire = %+v, %v, %v", other, ok, err)
 	}
 }
