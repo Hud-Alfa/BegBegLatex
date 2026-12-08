@@ -1,0 +1,70 @@
+This is pdfTeX, Version 3.141592653-2.6-1.40.26 (TeX Live 2024) (preloaded format=pdflatex 2024.4.1)  8 DEC 2026 10:12
+entering extended mode
+ restricted \write18 enabled.
+ file:line:error style messages enabled.
+ %&-line parsing enabled.
+**main.tex
+(./main.tex
+LaTeX2e <2023-11-01> patch level 1
+L3 programming layer <2024-02-20>
+(/usr/local/texlive/2024/texmf-dist/tex/latex/base/report.cls
+Document Class: report 2023/05/17 v1.4n Standard LaTeX document class
+(/usr/local/texlive/2024/texmf-dist/tex/latex/base/size11.clo
+File: size11.clo 2023/05/17 v1.4n Standard LaTeX file (size option)
+)
+\c@part=\count188
+)
+(/usr/local/texlive/2024/texmf-dist/tex/latex/natbib/natbib.sty
+Package: natbib 2010/09/13 8.31b (PWD, AO)
+)
+(/usr/local/texlive/2024/texmf-dist/tex/latex/hyperref/hyperref.sty
+Package: hyperref 2024-01-20 v7.01h Hypertext links for LaTeX
+)
+(./build/main.aux)
+
+LaTeX Font Warning: Font shape `OT1/cmr/bx/sc' undefined
+(Font)              using `OT1/cmr/bx/n' instead on input line 5.
+
+(./chapters/intro.tex
+./chapters/intro.tex:3: LaTeX Error: File `missing.sty' not found.
+
+Type X to quit or <RETURN> to proceed,
+or enter new name. (Default extension: sty)
+
+Enter file name: 
+./chapters/intro.tex:3: Emergency stop.
+<read *> 
+         
+l.3 \usepackage{missing}
+                        ^^M
+*** (cannot \read from terminal in nonstop modes)
+
+Underfull \hbox (badness 10000) in paragraph at lines 20--21
+
+ []
+
+Package natbib Warning: Citation `smith2020' on page 2 undefined on input line 
+40.
+
+)
+./main.tex:12: Undefined control sequence.
+l.12 \foo
+         (with parentheses in the source
+The control sequence at the end of the top line
+of your error message was never \def'ed.
+
+Overfull \hbox (12.3pt too wide) in paragraph at lines 30--32
+[]\OT1/cmr/m/n/10.95 A long line (with a parenthesis
+ []
+
+
+Package hyperref Warning: Token not allowed in a PDF string (Unicode):
+(hyperref)                removing `math shift' on input line 33.
+
+[1] (./build/main.aux)
+
+LaTeX Warning: There were undefined references.
+
+ )
+Output written on build/main.pdf (2 pages, 41234 bytes).
+SyncTeX written on build/main.synctex.gz.

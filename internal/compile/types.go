@@ -19,12 +19,16 @@ const (
 // Job describes one compile.
 type Job struct {
 	ProjectDir string
-	// MainFile is project-relative; for draft/focus mode it is the generated wrapper.
+	// MainFile is the project's main file, project-relative. Runners generate the wrapper
+	// main for draft and focus mode themselves.
 	MainFile string
 	Settings project.Settings
 	Phase    Phase
 	// OutDir is absolute, normally <ProjectDir>/.begbeg/build.
 	OutDir string
+	// FocusFile is the project-relative file open in the editor; focus mode compiles only it
+	// (\includeonly). Empty when unknown.
+	FocusFile string
 }
 
 // LogEntry is one parsed log message. Level is "error", "warning" or "info".
@@ -104,6 +108,8 @@ type Scheduler interface {
 	LastResult(projectID string) (Result, bool)
 	Forward(projectID, file string, line, col int) (SyncBox, error)
 	Inverse(projectID string, page int, x, y float64) (SyncPos, error)
+	// SetFocusFile records the file open in the editor, used by focus mode.
+	SetFocusFile(projectID, rel string)
 	// Close stops all compiles and timers.
 	Close()
 }

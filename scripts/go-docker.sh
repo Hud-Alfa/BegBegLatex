@@ -12,6 +12,6 @@ MSYS_NO_PATHCONV=1 exec docker run --rm ${PORTS:-} \
   -v "$root:/src" -w /src \
   -v begbeg-gomod:/go/pkg/mod \
   -v begbeg-gocache:/root/.cache/go-build \
-  -v begbeg-tectonic:/root/.cache/Tectonic \
+  -v begbeg-tectonic:/root/.cache/tectonic \
   -e CGO_ENABLED="${CGO_ENABLED:-0}" \
   golang:1.27 "$@"
