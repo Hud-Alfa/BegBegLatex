@@ -139,7 +139,7 @@ func TestWatcherQuietDuringCompile(t *testing.T) {
 	s.SetCompiling(p.ID, true)
 	os.MkdirAll(filepath.Join(p.Path, "_minted-main"), 0o755)
 	os.WriteFile(filepath.Join(p.Path, "_minted-main", "x.pygtex"), []byte("x"), 0o644)
-	os.WriteFile(filepath.Join(p.Path, "fig.md5"), []byte("x"), 0o644)
+	os.WriteFile(filepath.Join(p.Path, "main-figure0.md5"), []byte("x"), 0o644)
 	select {
 	case e := <-sub:
 		if e.Type != events.TypeFS {
@@ -180,6 +180,47 @@ func TestWatcherQuietDuringCompile(t *testing.T) {
 	os.WriteFile(filepath.Join(p.Path, "later.tex"), []byte("x"), 0o644)
 	if !waitFor(t, func() bool { return ch.count() == 2 }) {
 		t.Fatalf("onChange calls = %d after the quiet period", ch.count())
+	}
+}
+
+// A file the user edits during a compile is matched by name, not extension: data.table is
+// theirs and recompiles once afterwards, while main.out is the engine's and recompiles nothing.
+func TestWatcherEditDuringCompileByName(t *testing.T) {
+	s, ch, _ := newTestStore(t)
+	p := mustCreate(t, s, "blank")
+	s.Watch(p.ID)
+	defer s.Unwatch(p.ID)
+
+	s.SetCompiling(p.ID, true)
+	os.WriteFile(filepath.Join(p.Path, "data.table"), []byte("1 2"), 0o644)
+	time.Sleep(3 * s.pollInterval)
+	s.SetCompiling(p.ID, false)
+	if !waitFor(t, func() bool { return ch.count() == 1 }) {
+		t.Fatalf("onChange calls = %d after editing data.table, want 1", ch.count())
+	}
+
+	s.SetCompiling(p.ID, true)
+	os.WriteFile(filepath.Join(p.Path, "main.out"), []byte("x"), 0o644)
+	os.WriteFile(filepath.Join(p.Path, "main.pgf-plot.table"), []byte("x"), 0o644)
+	time.Sleep(3 * s.pollInterval)
+	s.SetCompiling(p.ID, false)
+	time.Sleep(CompileQuiet + 3*s.pollInterval)
+	if ch.count() != 1 {
+		t.Fatalf("engine output triggered a recompile: %d", ch.count())
+	}
+}
+
+func TestIsEngineOutput(t *testing.T) {
+	for rel, want := range map[string]bool{
+		"main.out": true, "main.pgf-plot.gnuplot": true, "figs/main-figure3.md5": true,
+		"main-gnuplottex-fig1.gnuplot": true, "_minted-main/x.pygtex": true, "_minted/x.pyg": true,
+		"pythontex-files-main/a.out": true, ".~begbeg-main.pytxcode": true,
+		"data.table": false, "plot.gnuplot": false, "fig.mps": false, "code.listing": false,
+		"notes.out": false, "deps.dep": false, "main.pdf": false, "_minted-other/x.pyg": false,
+	} {
+		if got := isEngineOutput(rel, "main"); got != want {
+			t.Errorf("isEngineOutput(%q) = %v, want %v", rel, got, want)
+		}
 	}
 }
 

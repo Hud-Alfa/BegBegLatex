@@ -509,7 +509,7 @@ func (s *scheduler) Status(id string) Status {
 	return st
 }
 
-// LastPDF returns <build dir>/<buildId>.pdf of the last good build. The file is never
+// LastPDF returns <build dir>/.served-<buildId>.pdf of the last good build. The file is never
 // rewritten in place; it is deleted once two newer builds succeeded.
 func (s *scheduler) LastPDF(id string) (string, string, bool) {
 	s.mu.Lock()

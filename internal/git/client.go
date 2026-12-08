@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/begbeglatex/begbeglatex/internal/fsutil"
@@ -46,6 +47,10 @@ type client struct {
 	bin      string
 	hooksDir string
 	identity func() (name, email string)
+
+	// scopeOnce sets showScope: `git config --show-scope` needs git 2.26.
+	scopeOnce sync.Once
+	showScope bool
 }
 
 // Option configures NewClient.
@@ -118,11 +123,12 @@ func (c *client) runWith(ctx context.Context, dir string, timeout time.Duration,
 		"-c", "core.fsmonitor=false",
 		"-c", "core.quotepath=off",
 		"-c", "protocol.ext.allow=never",
-		// Submodules carry their own config and hooks, and signing and external diff run
-		// programs; none of it is wanted from the app.
+		// Submodules carry their own config and hooks, and signing runs a program; none of it
+		// is wanted from the app. No command the app runs produces a diff.
 		"-c", "submodule.recurse=false",
+		"-c", "fetch.recurseSubmodules=false",
+		"-c", "push.recurseSubmodules=no",
 		"-c", "status.submoduleSummary=false",
-		"-c", "diff.external=",
 		"-c", "commit.gpgsign=false",
 		"-c", "tag.gpgsign=false",
 	}, append(extra, args...)...)
@@ -134,7 +140,9 @@ func (c *client) runWith(ctx context.Context, dir string, timeout time.Duration,
 		"GIT_ASKPASS=",
 		"SSH_ASKPASS=",
 		"LC_ALL=C",
-		"GIT_ALLOW_PROTOCOL=https:http:ssh:git:file",
+		// Without "file", a remote that is a local path (a bare repository inside the project,
+		// whose hooks would run on push) cannot be reached even if a check upstream misses it.
+		"GIT_ALLOW_PROTOCOL=https:http:ssh:git",
 		// Stops discovery at the project folder, so a repository in a parent folder (a home
 		// directory under version control, say) is never picked up.
 		"GIT_CEILING_DIRECTORIES="+filepath.Dir(dir),
@@ -188,29 +196,98 @@ func (c *client) isRepo(ctx context.Context, dir string) (bool, error) {
 // keep appearing, so only keys known to be harmless are let through. Reading config runs
 // nothing.
 func (c *client) checkConfig(ctx context.Context, dir string) error {
-	out, err := c.run(ctx, dir, localTimeout, "config", "--list", "--show-scope", "--no-includes", "--null")
+	entries, err := c.repoConfig(ctx, dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		key, val, _ := strings.Cut(e, "\n")
+		if reason := unsafeKey(key, val); reason != "" {
+			hint := "remove it to use git here"
+			if hintKeyRE.MatchString(key) {
+				hint = "remove it with `git config --unset " + key + "` to use git here"
+			}
+			return fmt.Errorf("%w: %s %s; %s", ErrUnsafeConfig, key, reason, hint)
+		}
+	}
+	return nil
+}
+
+// hintKeyRE is what may be pasted into a suggested shell command; subsection names can hold
+// anything.
+var hintKeyRE = regexp.MustCompile(`^[a-z0-9.-]+$`)
+
+// repoConfig returns the repository's own config entries as "key\nvalue".
+func (c *client) repoConfig(ctx context.Context, dir string) ([]string, error) {
+	c.scopeOnce.Do(func() { c.showScope = c.gitAtLeast(context.WithoutCancel(ctx), 2, 26) })
+	if !c.showScope {
+		// Older git cannot tell worktree config apart, so a repository that has any is refused.
+		gitDir, err := c.run(ctx, dir, localTimeout, "rev-parse", "--git-dir")
+		if err != nil {
+			return nil, err
+		}
+		gitDir = strings.TrimSpace(gitDir)
+		if !filepath.IsAbs(gitDir) {
+			gitDir = filepath.Join(dir, gitDir)
+		}
+		if _, err := os.Lstat(filepath.Join(gitDir, "config.worktree")); !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: config.worktree needs git 2.26 or later; update git to use it here", ErrUnsafeConfig)
+		}
+		out, err := c.configList(ctx, dir, "--local")
+		return splitNull(out), err
+	}
+	out, err := c.configList(ctx, dir, "--show-scope")
+	if err != nil {
+		return nil, err
+	}
+	// With --show-scope and --null every entry is "scope\x00key\nvalue\x00".
+	var entries []string
+	recs := strings.Split(out, "\x00")
+	for i := 0; i+1 < len(recs); i += 2 {
+		if recs[i] == "local" || recs[i] == "worktree" {
+			entries = append(entries, recs[i+1])
+		}
+		// Other scopes are the user's own system and global config, and our -c flags.
+	}
+	return entries, nil
+}
+
+func (c *client) configList(ctx context.Context, dir, flag string) (string, error) {
+	out, err := c.run(ctx, dir, localTimeout, "config", "--list", flag, "--no-includes", "--null")
 	if err != nil {
 		var ge *Error
 		// Exit status 1 with no output: there is no config at all.
 		if errors.As(err, &ge) && strings.TrimSpace(ge.Output) == "" {
-			return nil
+			return "", nil
 		}
-		return err
+		return "", err
 	}
-	// With --show-scope and --null every entry is "scope\x00key\nvalue\x00".
-	recs := strings.Split(out, "\x00")
-	for i := 0; i+1 < len(recs); i += 2 {
-		scope := recs[i]
-		if scope != "local" && scope != "worktree" {
-			continue // the user's own system and global config, and our -c flags
-		}
-		key, val, _ := strings.Cut(recs[i+1], "\n")
-		if reason := unsafeKey(key, val); reason != "" {
-			return fmt.Errorf("%w: %s %s; remove it with `git config --unset %s` to use git here",
-				ErrUnsafeConfig, key, reason, key)
+	return out, nil
+}
+
+func splitNull(out string) []string {
+	var entries []string
+	for _, e := range strings.Split(out, "\x00") {
+		if e != "" {
+			entries = append(entries, e)
 		}
 	}
-	return nil
+	return entries
+}
+
+var versionRE = regexp.MustCompile(`git version (\d+)\.(\d+)`)
+
+// gitAtLeast reports whether the installed git is major.minor or newer. An unreadable version
+// counts as old, which only costs the stricter check.
+func (c *client) gitAtLeast(ctx context.Context, major, minor int) bool {
+	out, err := c.run(ctx, "", localTimeout, "version")
+	m := versionRE.FindStringSubmatch(out)
+	if err != nil || m == nil {
+		return false
+	}
+	ma, _ := strconv.Atoi(m[1])
+	mi, _ := strconv.Atoi(m[2])
+	return ma > major || ma == major && mi >= minor
 }
 
 // safeKeys are repository config keys git itself writes on init and clone, or that only
@@ -221,6 +298,9 @@ var safeKeys = map[string]bool{
 	"core.symlinks": true, "core.autocrlf": true, "core.eol": true,
 	"user.name": true, "user.email": true, "init.defaultbranch": true,
 	"pull.rebase": true, "pull.ff": true, "extensions.objectformat": true,
+	// Written by editors, Git for Windows and git-lfs.
+	"core.longpaths": true, "core.untrackedcache": true, "core.commitgraph": true,
+	"fetch.prune": true, "lfs.repositoryformatversion": true,
 }
 
 var remoteNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
@@ -244,9 +324,16 @@ func unsafeKey(key, val string) string {
 			return "is not an https, ssh or git URL without credentials"
 		}
 		return ""
-	case section == "remote" && sub != "" && name == "fetch":
+	case section == "remote" && sub != "" && (name == "fetch" || name == "tagopt" || name == "prune"):
 		return ""
-	case section == "branch" && sub != "" && (name == "merge" || name == "rebase"):
+	case section == "branch" && sub != "" && (name == "merge" || name == "rebase" ||
+		name == "vscode-merge-base" || strings.HasPrefix(name, "github-pr-")):
+		return ""
+	case section == "gc":
+		// gc settings are thresholds and expiry times; none names a program.
+		return ""
+	case section == "submodule" && sub != "" && (name == "active" || name == "url"):
+		// Never used: every command runs with submodule recursion off.
 		return ""
 	case section == "branch" && sub != "" && name == "remote":
 		// The value may be a URL instead of a remote name.
@@ -418,11 +505,15 @@ func (c *client) Commit(ctx context.Context, dir, message string) (string, error
 	var ident []string
 	if c.identity != nil {
 		name, email := c.identity()
-		if name = strings.TrimSpace(name); name != "" {
-			ident = append(ident, "-c", "user.name="+name)
-		}
-		if email = strings.TrimSpace(email); email != "" {
-			ident = append(ident, "-c", "user.email="+email)
+		// The preferences only fill in what git's own config (any scope) leaves unset.
+		for _, kv := range [][2]string{{"user.name", name}, {"user.email", email}} {
+			val := strings.TrimSpace(kv[1])
+			if val == "" {
+				continue
+			}
+			if out, _ := c.run(ctx, dir, localTimeout, "config", "--get", kv[0]); strings.TrimSpace(out) == "" {
+				ident = append(ident, "-c", kv[0]+"="+val)
+			}
 		}
 	}
 	if out, err := c.runWith(ctx, dir, localTimeout, ident, "commit", "-m", message); err != nil {
@@ -528,6 +619,9 @@ func (c *client) Push(ctx context.Context, dir string) (string, error) {
 	if err := c.requireRepo(ctx, dir); err != nil {
 		return "", err
 	}
+	if err := c.checkRemote(ctx, dir, "origin", true); err != nil {
+		return "", err
+	}
 	return c.run(ctx, dir, remoteTimeout, "push", "--set-upstream", "origin", "HEAD")
 }
 
@@ -535,5 +629,43 @@ func (c *client) Pull(ctx context.Context, dir string) (string, error) {
 	if err := c.requireRepo(ctx, dir); err != nil {
 		return "", err
 	}
+	// git pull uses branch.<current>.remote, or origin when it is unset.
+	remote := "origin"
+	if branch, err := c.run(ctx, dir, localTimeout, "symbolic-ref", "-q", "--short", "HEAD"); err == nil {
+		if r, _ := c.run(ctx, dir, localTimeout, "config", "--get", "branch."+strings.TrimSpace(branch)+".remote"); strings.TrimSpace(r) != "" {
+			remote = strings.TrimSpace(r)
+		}
+	}
+	if err := c.checkRemote(ctx, dir, remote, false); err != nil {
+		return "", err
+	}
 	return c.run(ctx, dir, remoteTimeout, "pull", "--ff-only", "--no-recurse-submodules")
+}
+
+// checkRemote refuses a remote whose URL is not one ValidateRemote allows. A remote name with
+// no URL configured is taken by git as a path, so a bare repository named "origin" inside the
+// project would be pushed to and its hooks run.
+func (c *client) checkRemote(ctx context.Context, dir, remote string, push bool) error {
+	if ValidateRemote(remote) == nil {
+		return nil // branch.<name>.remote may hold a URL
+	}
+	if !remoteNameRE.MatchString(remote) {
+		return fmt.Errorf("%w: remote %q is not an https, ssh or git URL", project.ErrInvalid, remote)
+	}
+	// get-url applies insteadOf (and pushInsteadOf with --push), so the URL checked is the
+	// one git will use.
+	args := []string{"remote", "get-url", "--all", remote}
+	if push {
+		args = []string{"remote", "get-url", "--push", "--all", remote}
+	}
+	out, err := c.run(ctx, dir, localTimeout, args...)
+	if err != nil || strings.TrimSpace(out) == "" {
+		return fmt.Errorf("%w: remote %q has no URL; set one in the Git panel", project.ErrInvalid, remote)
+	}
+	for _, u := range strings.Fields(out) {
+		if err := ValidateRemote(u); err != nil {
+			return fmt.Errorf("remote %q: %w", remote, err)
+		}
+	}
+	return nil
 }

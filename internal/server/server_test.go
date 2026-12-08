@@ -303,6 +303,26 @@ func TestSessionRateLimited(t *testing.T) {
 	}
 }
 
+// Redeeming real launch links must not use up the attempts a later failed guess is charged.
+func TestSessionSuccessNotCharged(t *testing.T) {
+	e := newEnv(t, nil)
+	e.fakeClock()
+	for i := range 2 * sessionPerMin {
+		n, _ := e.srv.NewLaunchNonce()
+		if w := e.do(sessionReq(n)); w.Code != http.StatusOK {
+			t.Fatalf("redeem %d: %d", i, w.Code)
+		}
+	}
+	for i := range sessionPerMin {
+		if w := e.do(sessionReq("0123456789abcdef0123456789abcdef")); w.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: %d", i, w.Code)
+		}
+	}
+	if w := e.do(sessionReq("0123456789abcdef0123456789abcdef")); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("over the limit: %d", w.Code)
+	}
+}
+
 func TestHeaderOnlyAuth(t *testing.T) {
 	e := newEnv(t, nil)
 	for _, name := range []string{"t", "begbeg_t_8090"} {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 	"unicode"
@@ -69,9 +70,14 @@ func texSafe(s string) bool {
 
 // shellUnsafe are characters that keep their meaning inside the double quotes latexmk puts
 // around file names, or end them: latexmk runs the engine and bibtex through the shell.
-const shellUnsafe = "`$\"'\\;|&()<>*?[]!"
-
-const shellUnsafeList = "` $ \" ' \\ ; | & ( ) < > * ? [ ] !"
+// cmd.exe on Windows also expands %VAR% inside double quotes.
+var shellUnsafe, shellUnsafeList = func() (string, string) {
+	chars, list := "`$\"'\\;|&()<>*?[]!", "` $ \" ' \\ ; | & ( ) < > * ? [ ] !"
+	if runtime.GOOS == "windows" {
+		chars, list = chars+"%", list+" %"
+	}
+	return chars, list
+}()
 
 func shellSafe(s string) bool {
 	return !strings.ContainsAny(s, shellUnsafe) && !strings.ContainsFunc(s, unicode.IsControl)

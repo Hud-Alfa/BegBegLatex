@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -625,5 +626,11 @@ func TestForwardAndInverseThroughScheduler(t *testing.T) {
 	}
 	if _, err := h.s.Forward("p", "../etc/passwd", 1, 0); err == nil {
 		t.Fatal("accepted an unsafe path")
+	}
+}
+
+func TestShellSafePercent(t *testing.T) {
+	if got, want := shellSafe("C:/Users/%USERNAME%/paper"), runtime.GOOS != "windows"; got != want {
+		t.Fatalf("shellSafe with %%VAR%% = %v, want %v", got, want)
 	}
 }

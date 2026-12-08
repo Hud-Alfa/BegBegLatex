@@ -3,12 +3,14 @@ package project
 import (
 	"io/fs"
 	"path"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/begbeglatex/begbeglatex/internal/events"
+	"github.com/begbeglatex/begbeglatex/internal/fsutil"
 )
 
 type fileState struct {
@@ -152,7 +154,7 @@ func (s *store) poll(id, root string, stop <-chan struct{}, prev map[string]file
 			}
 			if !quiet {
 				fire = true
-			} else if slices.ContainsFunc(external, func(p string) bool { return !isEngineOutput(p) }) {
+			} else if slices.ContainsFunc(external, func(p string) bool { return !isEngineOutput(p, job) }) {
 				deferred = true
 			}
 		}
@@ -186,32 +188,59 @@ func isBuildOutput(rel, job string) bool {
 	return false
 }
 
-// engineExts are files packages write next to the sources while a compile runs (minted,
-// pythontex, tikz externalize, pgfplots, gnuplottex, \write18 helpers), under any job name.
+// engineExts are files packages write as <jobname>.<ext> while a compile runs (minted,
+// pythontex, tikz externalize, \write18 helpers).
 var engineExts = []string{
-	".pyg", ".pygtex", ".pygstyle", ".pytxcode", ".md5", ".dpth", ".dep", ".gnuplot", ".table",
-	".w18", ".cpt", ".mps", ".auxlock", ".listing", ".figlist", ".makefile",
+	".pyg", ".pygtex", ".pygstyle", ".pytxcode", ".md5", ".dpth", ".dep", ".w18", ".cpt",
+	".mps", ".auxlock", ".listing", ".figlist", ".makefile",
 }
 
-// engineDirs are folders such packages create in the project.
-var engineDirs = []string{"_minted", "pythontex-files-", "svg-inkscape"}
+// externalizeRE matches tikz externalize's <jobname>-figure<N> files, which land under
+// whatever prefix folder the document configures.
+var externalizeRE = regexp.MustCompile(`^-figure[0-9]+\.(md5|dpth|dep|log|pdf)$`)
 
 // isEngineOutput reports whether a change seen during a compile is the engine's own write.
-// Later compiles rewrite these files, so they are matched by name rather than by whether this
-// compile created them; a hand edit to one of them during a compile is the price of that.
-func isEngineOutput(rel string) bool {
-	for _, seg := range strings.Split(rel, "/") {
-		for _, d := range engineDirs {
-			if strings.HasPrefix(strings.ToLower(seg), d) {
+// Only names the engine derives from the job name (job is the main file without its
+// extension) count; anything else, such as a hand-edited data.table, may be the user's and
+// is left for the onChange after the compile.
+func isEngineOutput(rel, job string) bool {
+	var jobs []string
+	if job != "" {
+		base := strings.ToLower(path.Base(job))
+		// Tectonic compiles a generated wrapper whose job name carries the temp prefix.
+		jobs = []string{base, strings.ToLower(fsutil.TempPrefix) + base}
+	}
+	segs := strings.Split(strings.ToLower(rel), "/")
+	for _, seg := range segs[:len(segs)-1] {
+		if seg == "_minted" || seg == "svg-inkscape" {
+			return true
+		}
+		for _, j := range jobs {
+			if seg == "_minted-"+j || seg == "pythontex-files-"+j {
 				return true
 			}
 		}
 	}
-	name := strings.ToLower(path.Base(rel))
-	for _, e := range slices.Concat(buildExts, engineExts) {
-		// A PDF may be a figure the user just dropped in; an externalized one only costs an
-		// extra compile, as externalize skips figures whose .md5 is unchanged.
-		if e != ".pdf" && strings.HasSuffix(name, e) {
+	name := segs[len(segs)-1]
+	for _, j := range jobs {
+		rest, ok := strings.CutPrefix(name, j)
+		if !ok {
+			continue
+		}
+		if ext, ok := strings.CutPrefix(rest, "."); ok {
+			// pgfplots writes <jobname>.<id>.gnuplot and .table, with id "pgf-plot" by default.
+			if strings.HasSuffix(ext, ".gnuplot") || strings.HasSuffix(ext, ".table") {
+				return true
+			}
+			for _, e := range slices.Concat(buildExts, engineExts) {
+				// A PDF named after the job is a build output only beside the main file, which
+				// isBuildOutput already handles.
+				if e != ".pdf" && "."+ext == e {
+					return true
+				}
+			}
+		}
+		if strings.HasPrefix(rest, "-gnuplottex-fig") || externalizeRE.MatchString(rest) {
 			return true
 		}
 	}

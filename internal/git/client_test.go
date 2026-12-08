@@ -3,12 +3,15 @@ package git
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/begbeglatex/begbeglatex/internal/project"
 )
@@ -122,24 +125,47 @@ func TestSetRemote(t *testing.T) {
 	}
 }
 
+// gitDaemon serves root over git:// on a free local port, receive-pack included, and returns
+// the base URL.
+func gitDaemon(t *testing.T, root string) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+	cmd := exec.Command("git", "daemon", "--reuseaddr", "--listen=127.0.0.1", "--port="+strconv.Itoa(port),
+		"--base-path="+root, "--export-all", "--enable=receive-pack", root)
+	if err := cmd.Start(); err != nil {
+		t.Skipf("git daemon: %v", err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	addr := "127.0.0.1:" + strconv.Itoa(port)
+	for range 100 {
+		if conn, err := net.Dial("tcp", addr); err == nil {
+			conn.Close()
+			return "git://" + addr + "/"
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Skip("git daemon did not start")
+	return ""
+}
+
 func TestPushPullFastForward(t *testing.T) {
 	c, dir := newRepoClient(t)
 	ctx := context.Background()
-	bare := t.TempDir()
-	if out, err := exec.Command("git", "init", "--bare", bare).CombinedOutput(); err != nil {
+	root := t.TempDir()
+	if out, err := exec.Command("git", "init", "--bare", filepath.Join(root, "r.git")).CombinedOutput(); err != nil {
 		t.Fatalf("%s", out)
 	}
+	base := gitDaemon(t, root)
 	c.Init(ctx, dir)
 	os.WriteFile(filepath.Join(dir, "main.tex"), []byte("x"), 0o644)
 	c.Commit(ctx, dir, "one")
-	// A local path is not an allowed remote URL in the repository config, so the remote comes
-	// from the environment, which is the user's own.
-	for k, v := range map[string]string{
-		"GIT_CONFIG_COUNT": "2",
-		"GIT_CONFIG_KEY_0": "remote.origin.url", "GIT_CONFIG_VALUE_0": bare,
-		"GIT_CONFIG_KEY_1": "remote.origin.fetch", "GIT_CONFIG_VALUE_1": "+refs/heads/*:refs/remotes/origin/*",
-	} {
-		t.Setenv(k, v)
+	if _, err := c.SetRemote(ctx, dir, base+"r.git"); err != nil {
+		t.Fatal(err)
 	}
 	if out, err := c.Push(ctx, dir); err != nil {
 		t.Fatalf("push: %v\n%s", err, out)
@@ -150,6 +176,104 @@ func TestPushPullFastForward(t *testing.T) {
 	st, _ := c.Status(ctx, dir)
 	if st.Upstream == "" {
 		t.Errorf("no upstream after push: %+v", st)
+	}
+}
+
+// A remote name without a URL is a path to git. A bare repository named origin inside the
+// project would otherwise be pushed to, running its receive hooks.
+func TestLocalPathRemoteRefused(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("hook scripts need a POSIX shell")
+	}
+	c, dir := newRepoClient(t)
+	ctx := context.Background()
+	if _, err := c.Init(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, "main.tex"), []byte("x"), 0o644)
+	if _, err := c.Commit(ctx, dir, "one"); err != nil {
+		t.Fatal(err)
+	}
+	bare := filepath.Join(dir, "origin")
+	if out, err := exec.Command("git", "init", "--bare", bare).CombinedOutput(); err != nil {
+		t.Fatalf("%s", out)
+	}
+	marker := filepath.Join(t.TempDir(), "ran")
+	for _, h := range []string{"pre-receive", "update", "post-receive", "post-update", "pre-upload-pack"} {
+		os.WriteFile(filepath.Join(bare, "hooks", h), []byte("#!/bin/sh\ntouch '"+marker+"'\n"), 0o755)
+	}
+	gitIn(t, dir, "config", "branch.main.remote", "origin")
+	gitIn(t, dir, "config", "branch.main.merge", "refs/heads/main")
+
+	if _, err := c.Push(ctx, dir); !errors.Is(err, project.ErrInvalid) {
+		t.Errorf("push: %v", err)
+	}
+	if _, err := c.Pull(ctx, dir); !errors.Is(err, project.ErrInvalid) {
+		t.Errorf("pull: %v", err)
+	}
+	// A local path from the user's own config is refused as well.
+	for k, v := range map[string]string{
+		"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "remote.origin.url", "GIT_CONFIG_VALUE_0": bare,
+	} {
+		t.Setenv(k, v)
+	}
+	if _, err := c.Push(ctx, dir); !errors.Is(err, project.ErrInvalid) {
+		t.Errorf("push to configured local path: %v", err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("hook of the local remote ran")
+	}
+	// Even unchecked, git itself refuses the file transport.
+	if out, err := c.run(ctx, dir, localTimeout, "push", bare, "HEAD"); err == nil || !strings.Contains(out, "transport 'file' not allowed") {
+		t.Errorf("direct push: %v %s", err, out)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("hook of the local remote ran")
+	}
+}
+
+func TestUnsafeConfigHint(t *testing.T) {
+	c, dir := newRepoClient(t)
+	gitIn(t, dir, "init")
+	gitIn(t, dir, "config", "core.sshCommand", "touch pwned")
+	_, err := c.Status(context.Background(), dir)
+	if !errors.Is(err, ErrUnsafeConfig) || !strings.Contains(err.Error(), "git config --unset core.sshcommand") {
+		t.Fatalf("status: %v", err)
+	}
+
+	c, dir = newRepoClient(t)
+	gitIn(t, dir, "init")
+	gitIn(t, dir, "config", "credential.https://x;touch pwned.helper", "!touch pwned")
+	_, err = c.Status(context.Background(), dir)
+	if !errors.Is(err, ErrUnsafeConfig) || strings.Contains(err.Error(), "git config --unset") {
+		t.Fatalf("status: %v", err)
+	}
+}
+
+// git before 2.26 has no --show-scope; the local config is checked on its own and worktree
+// config refused outright.
+func TestConfigCheckWithoutShowScope(t *testing.T) {
+	legacy := func(t *testing.T) (*client, string) {
+		c, dir := newRepoClient(t)
+		c.scopeOnce.Do(func() {})
+		c.showScope = false
+		gitIn(t, dir, "init")
+		return c, dir
+	}
+	ctx := context.Background()
+	c, dir := legacy(t)
+	gitIn(t, dir, "config", "user.name", "Ada")
+	if st, err := c.Status(ctx, dir); err != nil || !st.IsRepo {
+		t.Fatalf("harmless config: %+v %v", st, err)
+	}
+	gitIn(t, dir, "config", "core.sshCommand", "touch pwned")
+	if _, err := c.Status(ctx, dir); !errors.Is(err, ErrUnsafeConfig) {
+		t.Fatalf("unsafe config: %v", err)
+	}
+	c, dir = legacy(t)
+	os.WriteFile(filepath.Join(dir, ".git", "config.worktree"), []byte("[core]\n\tsshCommand = touch pwned\n"), 0o644)
+	if _, err := c.Status(ctx, dir); !errors.Is(err, ErrUnsafeConfig) {
+		t.Fatalf("config.worktree: %v", err)
 	}
 }
 
@@ -217,6 +341,15 @@ func TestHarmlessRepoConfigAccepted(t *testing.T) {
 	gitIn(t, dir, "remote", "add", "origin", "https://github.com/a/b.git")
 	gitIn(t, dir, "config", "branch.main.remote", "origin")
 	gitIn(t, dir, "config", "branch.main.merge", "refs/heads/main")
+	for _, kv := range [][2]string{
+		{"branch.main.vscode-merge-base", "origin/main"}, {"branch.main.github-pr-owner-number", "a#b#1"},
+		{"remote.origin.tagOpt", "--no-tags"}, {"remote.origin.prune", "true"},
+		{"core.longpaths", "true"}, {"core.untrackedCache", "true"}, {"core.commitGraph", "true"},
+		{"fetch.prune", "true"}, {"gc.auto", "0"}, {"lfs.repositoryformatversion", "0"},
+		{"submodule.lib.active", "true"}, {"submodule.lib.url", "../lib.git"},
+	} {
+		gitIn(t, dir, "config", kv[0], kv[1])
+	}
 	if st, err := c.Status(context.Background(), dir); err != nil || !st.IsRepo {
 		t.Fatalf("status: %+v %v", st, err)
 	}
@@ -325,5 +458,40 @@ func TestCommitIdentity(t *testing.T) {
 	log, err := c.Log(ctx, dir, 1)
 	if err != nil || len(log) != 1 || log[0].Author != "Ada Lovelace" || log[0].Email != "ada@example.com" {
 		t.Fatalf("log %+v, %v", log, err)
+	}
+}
+
+// An identity git already has, from any config scope, is never replaced by the preferences;
+// they only fill in a missing field.
+func TestCommitIdentityKeepsExisting(t *testing.T) {
+	c, dir := newRepoClient(t)
+	for _, k := range []string{"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"} {
+		t.Setenv(k, "")
+		os.Unsetenv(k)
+	}
+	ctx := context.Background()
+	if _, err := c.Init(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, dir, "config", "user.name", "Repo Ada")
+	c.identity = func() (string, string) { return "Prefs Bob", "bob@example.com" }
+	os.WriteFile(filepath.Join(dir, "main.tex"), []byte("x"), 0o644)
+	if _, err := c.Commit(ctx, dir, "one"); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, dir, "config", "user.email", "repo@example.com")
+	os.WriteFile(filepath.Join(dir, "main.tex"), []byte("y"), 0o644)
+	if _, err := c.Commit(ctx, dir, "two"); err != nil {
+		t.Fatal(err)
+	}
+	log, err := c.Log(ctx, dir, 2)
+	if err != nil || len(log) != 2 {
+		t.Fatalf("log %+v, %v", log, err)
+	}
+	if log[1].Author != "Repo Ada" || log[1].Email != "bob@example.com" {
+		t.Errorf("first commit by %s <%s>, want Repo Ada <bob@example.com>", log[1].Author, log[1].Email)
+	}
+	if log[0].Author != "Repo Ada" || log[0].Email != "repo@example.com" {
+		t.Errorf("second commit by %s <%s>, want Repo Ada <repo@example.com>", log[0].Author, log[0].Email)
 	}
 }

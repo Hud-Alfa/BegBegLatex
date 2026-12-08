@@ -74,19 +74,11 @@ func (s *Server) NewLaunchNonce() (string, error) {
 	return n, nil
 }
 
-// redeemNonce consumes n. A nonce is gone after its first presentation, valid or not.
-func (s *Server) redeemNonce(n string) bool {
-	s.nonces.mu.Lock()
-	defer s.nonces.mu.Unlock()
-	exp, ok := s.nonces.pending[n]
-	if !ok {
-		return false
-	}
-	delete(s.nonces.pending, n)
-	return s.now().Before(exp)
-}
-
-func (s *Server) allowSessionAttempt() bool {
+// redeemNonce consumes n. A nonce is gone after its first presentation, valid or not. Only a
+// failed lookup (unknown, expired or spent) costs a session attempt, so a user who opens many
+// launch links is never locked out; limited reports an empty bucket, in which case n is not
+// read at all.
+func (s *Server) redeemNonce(n string) (ok, limited bool) {
 	now := s.now()
 	b := &s.nonces
 	b.mu.Lock()
@@ -94,17 +86,19 @@ func (s *Server) allowSessionAttempt() bool {
 	if b.last.IsZero() {
 		b.tokens = sessionPerMin
 	} else {
-		b.tokens += now.Sub(b.last).Minutes() * sessionPerMin
-		if b.tokens > sessionPerMin {
-			b.tokens = sessionPerMin
-		}
+		b.tokens = min(b.tokens+now.Sub(b.last).Minutes()*sessionPerMin, sessionPerMin)
 	}
 	b.last = now
 	if b.tokens < 1 {
-		return false
+		return false, true
+	}
+	exp, found := b.pending[n]
+	delete(b.pending, n)
+	if found && now.Before(exp) {
+		return true, false
 	}
 	b.tokens--
-	return true
+	return false, false
 }
 
 func (s *Server) authorized(r *http.Request) bool {
@@ -125,11 +119,12 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) error {
 	if !validNonce(body.Nonce) {
 		return errBadNonce
 	}
-	if !s.allowSessionAttempt() {
+	ok, limited := s.redeemNonce(body.Nonce)
+	if limited {
 		w.Header().Set("Retry-After", "60")
 		return &apiError{http.StatusTooManyRequests, "rate_limited", "too many session attempts; try again in a minute"}
 	}
-	if !s.redeemNonce(body.Nonce) {
+	if !ok {
 		return errBadNonce
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"token": s.d.Token})
