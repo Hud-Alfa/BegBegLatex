@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/begbeglatex/begbeglatex/internal/engine"
 	"github.com/begbeglatex/begbeglatex/internal/fsutil"
@@ -58,11 +59,23 @@ func prepare(job Job) (prepared, *Result) {
 // watcher.
 func wrapperName(mainBase string) string { return fsutil.TempPrefix + mainBase }
 
-// texUnsafe are characters that change meaning inside TeX source; names containing them are
-// not written into generated TeX.
+// texUnsafe are characters that change meaning inside TeX source; names containing them, or
+// control characters, are not written into generated TeX.
 const texUnsafe = "\\{}%#$^&~\"\n\r\t"
 
-func texSafe(s string) bool { return !strings.ContainsAny(s, texUnsafe) }
+func texSafe(s string) bool {
+	return !strings.ContainsAny(s, texUnsafe) && !strings.ContainsFunc(s, unicode.IsControl)
+}
+
+// shellUnsafe are characters that keep their meaning inside the double quotes latexmk puts
+// around file names, or end them: latexmk runs the engine and bibtex through the shell.
+const shellUnsafe = "`$\"'\\;|&()<>*?[]!"
+
+const shellUnsafeList = "` $ \" ' \\ ; | & ( ) < > * ? [ ] !"
+
+func shellSafe(s string) bool {
+	return !strings.ContainsAny(s, shellUnsafe) && !strings.ContainsFunc(s, unicode.IsControl)
+}
 
 func trimExt(name string) string { return strings.TrimSuffix(name, filepath.Ext(name)) }
 
@@ -370,6 +383,19 @@ func (r latexmkRunner) Run(ctx context.Context, job Job) (Result, error) {
 	if r.path == "" {
 		return Result{}, errors.New("latexmk was not found; install TeX Live or switch the engine to Tectonic")
 	}
+	if !shellSafe(job.MainFile) {
+		msg := fmt.Sprintf("latexmk cannot compile %q: with latexmk, file and folder names must not contain any of %s or control characters. Rename it or switch the engine to Tectonic.", job.MainFile, shellUnsafeList)
+		return Result{Log: msg, Entries: []LogEntry{{Level: levelError, Message: msg}}}, nil
+	}
+	if !shellSafe(filepath.ToSlash(job.ProjectDir)) || !shellSafe(filepath.ToSlash(job.OutDir)) {
+		msg := fmt.Sprintf("latexmk cannot compile this project: its folder path must not contain any of %s or control characters. Move or rename the folder, or switch the engine to Tectonic.", shellUnsafeList)
+		return Result{Log: msg, Entries: []LogEntry{{Level: levelError, Message: msg}}}, nil
+	}
+	var notes []LogEntry
+	if job.FocusFile != "" && !shellSafe(job.FocusFile) {
+		notes = append(notes, LogEntry{Level: levelInfo, Message: fmt.Sprintf("Focus mode skipped: with latexmk, %s must not contain any of %s.", job.FocusFile, shellUnsafeList)})
+		job.FocusFile = ""
+	}
 	p, failed := prepare(job)
 	if failed != nil {
 		return *failed, nil
@@ -401,7 +427,8 @@ func (r latexmkRunner) Run(ctx context.Context, job Job) (Result, error) {
 	// latexmk keeps the .aux in the build dir itself, so only draft and focus need code before
 	// the main file. -usepretex keeps the job name; a wrapper file would need a name latexmk
 	// accepts and kpathsea's paranoid mode can read.
-	lines, notes := preamble(job, p)
+	lines, more := preamble(job, p)
+	notes = append(notes, more...)
 	if len(lines) > 0 {
 		args = append(args, "-usepretex="+strings.Join(lines, ""))
 	}

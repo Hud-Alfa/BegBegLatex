@@ -20,7 +20,23 @@ const (
 	launchNonceLen = 16
 )
 
-var errTooManyNonces = &apiError{http.StatusTooManyRequests, "rate_limited", "too many pending launch nonces"}
+var (
+	errTooManyNonces = &apiError{http.StatusTooManyRequests, "rate_limited", "too many pending launch nonces"}
+	errBadNonce      = &apiError{http.StatusUnauthorized, "unauthorized", "launch link expired or already used; open BegBegLatex from the app again"}
+)
+
+// validNonce reports whether n has the shape NewLaunchNonce gives: lower-case hex.
+func validNonce(n string) bool {
+	if len(n) != 2*launchNonceLen {
+		return false
+	}
+	for _, c := range n {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
 
 type nonces struct {
 	mu      sync.Mutex
@@ -98,18 +114,23 @@ func (s *Server) authorized(r *http.Request) bool {
 
 // session is the only unauthenticated API route.
 func (s *Server) session(w http.ResponseWriter, r *http.Request) error {
-	if !s.allowSessionAttempt() {
-		w.Header().Set("Retry-After", "60")
-		return &apiError{http.StatusTooManyRequests, "rate_limited", "too many session attempts; try again in a minute"}
-	}
 	var body struct {
 		Nonce string `json:"nonce"`
 	}
 	if err := decodeJSON(w, r, &body, 4<<10); err != nil {
 		return err
 	}
-	if body.Nonce == "" || !s.redeemNonce(body.Nonce) {
-		return &apiError{http.StatusUnauthorized, "unauthorized", "launch link expired or already used; open BegBegLatex from the app again"}
+	// Malformed nonces cannot match, so they are turned away without using up the attempts
+	// a page with a real launch link needs.
+	if !validNonce(body.Nonce) {
+		return errBadNonce
+	}
+	if !s.allowSessionAttempt() {
+		w.Header().Set("Retry-After", "60")
+		return &apiError{http.StatusTooManyRequests, "rate_limited", "too many session attempts; try again in a minute"}
+	}
+	if !s.redeemNonce(body.Nonce) {
+		return errBadNonce
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"token": s.d.Token})
 	return nil

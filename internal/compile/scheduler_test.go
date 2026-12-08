@@ -308,7 +308,7 @@ func TestErrorKeepsLastGoodPDF(t *testing.T) {
 	h.s.CompileNow("p", false)
 	h.nextEvent(t, StateDone)
 	pdf, build, ok := h.s.LastPDF("p")
-	if !ok || filepath.Base(pdf) != build+".pdf" {
+	if !ok || filepath.Base(pdf) != servedPrefix+build+".pdf" {
 		t.Fatalf("LastPDF %q %v", pdf, ok)
 	}
 
@@ -318,8 +318,16 @@ func TestErrorKeepsLastGoodPDF(t *testing.T) {
 	h.write("broken")
 	h.s.CompileNow("p", false)
 	e := h.nextEvent(t, StateError)
-	if e.Counts.Errors != 1 {
+	if e.Counts.Errors != 1 || e.LastGoodBuildID != build || e.BuildID == build {
 		t.Fatalf("error event %+v", e)
+	}
+	if got, ok := h.s.BuildPDF("p", build); !ok || got != pdf {
+		t.Fatalf("BuildPDF of the good build: %q %v", got, ok)
+	}
+	for _, bad := range []string{e.BuildID, "../x", ""} {
+		if got, ok := h.s.BuildPDF("p", bad); ok {
+			t.Errorf("BuildPDF(%q) = %q", bad, got)
+		}
 	}
 	pdf2, build2, ok := h.s.LastPDF("p")
 	got, _ := os.ReadFile(pdf2)
@@ -330,7 +338,7 @@ func TestErrorKeepsLastGoodPDF(t *testing.T) {
 	if !ok || res.OK || len(res.Entries) != 1 || res.Entries[0].Line != 3 {
 		t.Fatalf("LastResult %+v", res)
 	}
-	if st := h.s.Status("p"); st.State != StateError || st.Counts.Errors != 1 {
+	if st := h.s.Status("p"); st.State != StateError || st.Counts.Errors != 1 || st.LastGoodBuildID != build {
 		t.Fatalf("status %+v", st)
 	}
 }
@@ -444,12 +452,41 @@ func TestLastPDFFromPreviousSession(t *testing.T) {
 	}
 	p := servedPDF(out, "abc-7")
 	os.WriteFile(p, []byte("%PDF"), 0o644)
-	if got, build, ok := h.s.LastPDF("p"); !ok || got != p || build != "abc-7" {
-		t.Fatalf("LastPDF %q %q %v", got, build, ok)
-	}
 	os.WriteFile(filepath.Join(out, currentName), []byte("../../x"), 0o644)
 	if got, _, ok := h.s.LastPDF("p"); ok {
 		t.Fatalf("followed a bad build ID to %q", got)
+	}
+	os.WriteFile(filepath.Join(out, currentName), []byte("abc-7\n"), 0o644)
+	if got, build, ok := h.s.LastPDF("p"); !ok || got != p || build != "abc-7" {
+		t.Fatalf("LastPDF %q %q %v", got, build, ok)
+	}
+	if st := h.s.Status("p"); st.State != StateIdle || st.LastGoodBuildID != "abc-7" {
+		t.Fatalf("status %+v", st)
+	}
+	// A failed first compile of the session reports the previous session's build as good.
+	h.r.mu.Lock()
+	h.r.fail = true
+	h.r.mu.Unlock()
+	h.s.CompileNow("p", false)
+	if e := h.nextEvent(t, StateError); e.LastGoodBuildID != "abc-7" {
+		t.Fatalf("error event %+v", e)
+	}
+}
+
+// Served copies of versions before the .served- prefix are taken over, not lost.
+func TestUnprefixedServedBuildMigrates(t *testing.T) {
+	h := newHarness(t, 5, 60_000)
+	out := filepath.Join(h.dir, ".begbeg", "build")
+	os.MkdirAll(out, 0o755)
+	os.WriteFile(filepath.Join(out, currentName), []byte("abc-7"), 0o644)
+	os.WriteFile(filepath.Join(out, "abc-7.pdf"), []byte("%PDF old"), 0o644)
+	os.WriteFile(filepath.Join(out, "abc-7.synctex.gz"), []byte("x"), 0o644)
+	got, build, ok := h.s.LastPDF("p")
+	if !ok || build != "abc-7" || got != servedPDF(out, "abc-7") {
+		t.Fatalf("LastPDF %q %q %v", got, build, ok)
+	}
+	if _, err := os.Stat(servedSynctex(out, "abc-7")); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -458,6 +495,8 @@ func TestServedBuildsKeepTheLastTwo(t *testing.T) {
 	out := filepath.Join(h.dir, ".begbeg", "build")
 	os.MkdirAll(out, 0o755)
 	os.WriteFile(filepath.Join(out, "last.pdf"), []byte("%PDF"), 0o644)
+	// The output of a main named chapter-1.tex looks like a build ID; pruning must skip it.
+	os.WriteFile(filepath.Join(out, "chapter-1.pdf"), []byte("%PDF"), 0o644)
 	var builds []string
 	for i := range 3 {
 		h.write(fmt.Sprint("v", i))
@@ -471,10 +510,13 @@ func TestServedBuildsKeepTheLastTwo(t *testing.T) {
 	if got, _ := os.ReadFile(pdf); !strings.Contains(string(got), "v2") {
 		t.Fatalf("served %q", got)
 	}
-	for _, name := range []string{builds[0] + ".pdf", "last.pdf"} {
+	for _, name := range []string{servedPrefix + builds[0] + ".pdf", "last.pdf"} {
 		if _, err := os.Stat(filepath.Join(out, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s not pruned", name)
 		}
+	}
+	if _, err := os.Stat(filepath.Join(out, "chapter-1.pdf")); err != nil {
+		t.Errorf("engine output pruned: %v", err)
 	}
 	if _, err := os.Stat(servedPDF(out, builds[1])); err != nil {
 		t.Errorf("previous build pruned: %v", err)

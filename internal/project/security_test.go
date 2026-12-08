@@ -137,7 +137,9 @@ func TestWatcherQuietDuringCompile(t *testing.T) {
 	defer s.Unwatch(p.ID)
 
 	s.SetCompiling(p.ID, true)
-	os.WriteFile(filepath.Join(p.Path, "minted-out.tex"), []byte("x"), 0o644)
+	os.MkdirAll(filepath.Join(p.Path, "_minted-main"), 0o755)
+	os.WriteFile(filepath.Join(p.Path, "_minted-main", "x.pygtex"), []byte("x"), 0o644)
+	os.WriteFile(filepath.Join(p.Path, "fig.md5"), []byte("x"), 0o644)
 	select {
 	case e := <-sub:
 		if e.Type != events.TypeFS {
@@ -146,15 +148,37 @@ func TestWatcherQuietDuringCompile(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("change during the compile not published")
 	}
-	s.SetCompiling(p.ID, false)
-	time.Sleep(100 * time.Millisecond)
+	// A real edit while the compile runs must not be lost: it waits for the quiet window.
+	os.WriteFile(filepath.Join(p.Path, "chapter.tex"), []byte("edited"), 0o644)
+	time.Sleep(3 * s.pollInterval)
 	if ch.count() != 0 {
-		t.Fatalf("recompile triggered by a change during the compile")
+		t.Fatalf("recompile triggered during the compile")
+	}
+	s.SetCompiling(p.ID, false)
+	time.Sleep(CompileQuiet / 2)
+	if ch.count() != 0 {
+		t.Fatalf("recompile triggered inside the quiet window")
+	}
+	if !waitFor(t, func() bool { return ch.count() == 1 }) {
+		t.Fatalf("onChange calls = %d after the quiet period, want 1", ch.count())
+	}
+	time.Sleep(3 * s.pollInterval)
+	if ch.count() != 1 {
+		t.Fatalf("onChange calls = %d, want exactly 1", ch.count())
 	}
 
-	time.Sleep(CompileQuiet)
+	// Engine outputs alone during a compile trigger nothing.
+	s.SetCompiling(p.ID, true)
+	os.WriteFile(filepath.Join(p.Path, "_minted-main", "x.pygtex"), []byte("rewritten"), 0o644)
+	time.Sleep(3 * s.pollInterval)
+	s.SetCompiling(p.ID, false)
+	time.Sleep(CompileQuiet + 3*s.pollInterval)
+	if ch.count() != 1 {
+		t.Fatalf("engine output triggered a recompile: %d", ch.count())
+	}
+
 	os.WriteFile(filepath.Join(p.Path, "later.tex"), []byte("x"), 0o644)
-	if !waitFor(t, func() bool { return ch.count() == 1 }) {
+	if !waitFor(t, func() bool { return ch.count() == 2 }) {
 		t.Fatalf("onChange calls = %d after the quiet period", ch.count())
 	}
 }

@@ -75,6 +75,8 @@ type Status struct {
 	BuildID    string        `json:"buildId,omitempty"`
 	DurationMs int64         `json:"durationMs,omitempty"`
 	Counts     events.Counts `json:"counts"`
+	// LastGoodBuildID is the build /pdf serves, which BuildID is not after a failed compile.
+	LastGoodBuildID string `json:"lastGoodBuildId,omitempty"`
 }
 
 // SyncBox is a forward SyncTeX hit in PDF points.
@@ -104,6 +106,9 @@ type Scheduler interface {
 	Status(projectID string) Status
 	// LastPDF returns the last good PDF and its build ID.
 	LastPDF(projectID string) (path, buildID string, ok bool)
+	// BuildPDF returns the PDF of one build while it is kept (the current and the previous
+	// good build).
+	BuildPDF(projectID, buildID string) (path string, ok bool)
 	// LastResult returns the most recent compile result, good or not, for GET .../log.
 	LastResult(projectID string) (Result, bool)
 	Forward(projectID, file string, line, col int) (SyncBox, error)

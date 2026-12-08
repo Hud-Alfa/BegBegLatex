@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -26,6 +27,8 @@ const gitDir = ".git"
 func isGitDir(seg string) bool {
 	return strings.EqualFold(seg, gitDir) || strings.EqualFold(seg, "git~1")
 }
+
+var shortNameRE = regexp.MustCompile(`~[0-9]`)
 
 // MaxLen caps the length of a client path.
 const MaxLen = 1024
@@ -78,6 +81,10 @@ func clean(rel string, allowEmpty bool, goos string) (string, error) {
 			base, _, _ := strings.Cut(s, ".")
 			if windowsDevices[strings.ToUpper(strings.TrimRight(base, " "))] {
 				return "", reject(rel, "reserved device name")
+			}
+			// An 8.3 short name ("BEGBEG~1") can address a reserved folder under another name.
+			if shortNameRE.MatchString(s) {
+				return "", reject(rel, "8.3 short names are not allowed")
 			}
 		}
 		if isGitDir(s) {

@@ -499,6 +499,20 @@ func TestE2EErrorKeepsPDF(t *testing.T) {
 	if build != goodBuild || !bytes.Equal(still, good) {
 		t.Fatalf("PDF changed after a failed compile: build %s, was %s", build, goodBuild)
 	}
+	if bad.LastGoodBuildID != goodBuild {
+		t.Fatalf("error event lastGoodBuildId %q, want %s", bad.LastGoodBuildID, goodBuild)
+	}
+	code, body, _ := e.do("GET", "/api/projects/"+p.ID+"/status", nil)
+	var st struct {
+		BuildID         string `json:"buildId"`
+		LastGoodBuildID string `json:"lastGoodBuildId"`
+	}
+	if code != http.StatusOK || json.Unmarshal(body, &st) != nil || st.LastGoodBuildID != goodBuild || st.BuildID != bad.BuildID {
+		t.Fatalf("status after a failed compile: %d %s", code, body)
+	}
+	if code, _, _ := e.do("GET", "/api/projects/"+p.ID+"/pdf?v="+bad.BuildID, nil); code != http.StatusNotFound {
+		t.Fatalf("PDF of the failed build: %d", code)
+	}
 
 	e.put(p.ID, "main.tex", orig)
 	fixed, _ := e.idle(p.ID, compile.PhaseFull, 2*time.Second, 2*time.Minute)

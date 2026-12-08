@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/begbeglatex/begbeglatex/internal/fsutil"
 	"github.com/begbeglatex/begbeglatex/internal/project"
 )
 
@@ -94,6 +95,13 @@ func (c *client) run(ctx context.Context, dir string, timeout time.Duration, arg
 		"-c", "core.fsmonitor=false",
 		"-c", "core.quotepath=off",
 		"-c", "protocol.ext.allow=never",
+		// Submodules carry their own config and hooks, and signing and external diff run
+		// programs; none of it is wanted from the app.
+		"-c", "submodule.recurse=false",
+		"-c", "status.submoduleSummary=false",
+		"-c", "diff.external=",
+		"-c", "commit.gpgsign=false",
+		"-c", "tag.gpgsign=false",
 	}, args...)
 	cmd := exec.CommandContext(ctx, c.bin, full...)
 	cmd.Dir = dir
@@ -152,23 +160,28 @@ func (c *client) isRepo(ctx context.Context, dir string) (bool, error) {
 	return true, c.checkConfig(ctx, dir)
 }
 
-// checkConfig refuses repositories whose local config names a program for git to run, or
-// pulls in other config files that could. Reading config runs nothing.
+// checkConfig refuses repositories whose own config (local or worktree scope) sets anything
+// outside allowedKey. Many keys make git run a program or read another file, and new ones
+// keep appearing, so only keys known to be harmless are let through. Reading config runs
+// nothing.
 func (c *client) checkConfig(ctx context.Context, dir string) error {
-	out, err := c.run(ctx, dir, localTimeout, "config", "--local", "--no-includes", "--null", "--list")
+	out, err := c.run(ctx, dir, localTimeout, "config", "--list", "--show-scope", "--no-includes", "--null")
 	if err != nil {
 		var ge *Error
-		// Exit status 1 with no output: the config file is empty or missing.
+		// Exit status 1 with no output: there is no config at all.
 		if errors.As(err, &ge) && strings.TrimSpace(ge.Output) == "" {
 			return nil
 		}
 		return err
 	}
-	for _, rec := range strings.Split(out, "\x00") {
-		key, val, _ := strings.Cut(rec, "\n")
-		if key == "" {
-			continue
+	// With --show-scope and --null every entry is "scope\x00key\nvalue\x00".
+	recs := strings.Split(out, "\x00")
+	for i := 0; i+1 < len(recs); i += 2 {
+		scope := recs[i]
+		if scope != "local" && scope != "worktree" {
+			continue // the user's own system and global config, and our -c flags
 		}
+		key, val, _ := strings.Cut(recs[i+1], "\n")
 		if reason := unsafeKey(key, val); reason != "" {
 			return fmt.Errorf("%w: %s %s; remove it with `git config --unset %s` to use git here",
 				ErrUnsafeConfig, key, reason, key)
@@ -177,15 +190,49 @@ func (c *client) checkConfig(ctx context.Context, dir string) error {
 	return nil
 }
 
-// unsafeKey returns why a local config entry is refused, or "". Section and variable names
-// arrive lower-cased from git; subsections keep their case.
+// safeKeys are repository config keys git itself writes on init and clone, or that only
+// name things, and run nothing.
+var safeKeys = map[string]bool{
+	"core.repositoryformatversion": true, "core.filemode": true, "core.bare": true,
+	"core.logallrefupdates": true, "core.ignorecase": true, "core.precomposeunicode": true,
+	"core.symlinks": true, "core.autocrlf": true, "core.eol": true,
+	"user.name": true, "user.email": true, "init.defaultbranch": true,
+	"pull.rebase": true, "pull.ff": true, "extensions.objectformat": true,
+}
+
+var remoteNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]*$`)
+
+// unsafeKey returns why a repository config entry is refused, or "". Section and variable
+// names arrive lower-cased from git; subsections keep their case.
 func unsafeKey(key, val string) string {
 	section, rest, _ := strings.Cut(key, ".")
 	sub, name := "", rest
 	if i := strings.LastIndex(rest, "."); i >= 0 {
 		sub, name = rest[:i], rest[i+1:]
 	}
+	if strings.ContainsFunc(val, func(r rune) bool { return r < ' ' && r != '\t' }) {
+		return "has a control character in its value"
+	}
 	switch {
+	case safeKeys[key]:
+		return ""
+	case section == "remote" && sub != "" && (name == "url" || name == "pushurl"):
+		if ValidateRemote(val) != nil {
+			return "is not an https, ssh or git URL without credentials"
+		}
+		return ""
+	case section == "remote" && sub != "" && name == "fetch":
+		return ""
+	case section == "branch" && sub != "" && (name == "merge" || name == "rebase"):
+		return ""
+	case section == "branch" && sub != "" && name == "remote":
+		// The value may be a URL instead of a remote name.
+		if remoteNameRE.MatchString(val) || ValidateRemote(val) == nil {
+			return ""
+		}
+		return "is neither a remote name nor an allowed URL"
+	case key == "extensions.worktreeconfig":
+		return "reads per-worktree config"
 	case section == "filter":
 		return "runs a filter program on checkout and add"
 	case key == "core.sshcommand", key == "core.gitproxy", key == "core.askpass":
@@ -195,15 +242,15 @@ func unsafeKey(key, val string) string {
 	case section == "include", section == "includeif":
 		return "includes another config file"
 	case section == "credential" && name == "helper":
-		// Any repo-local helper is refused: "!cmd" runs a shell and "store --file=..." writes
-		// the user's credentials wherever the repo says. The user's global helper still applies.
+		// "!cmd" runs a shell and "store --file=..." writes the user's credentials wherever the
+		// repo says. The user's global helper still applies.
 		return "sets a repository-local credential helper"
 	case section == "remote" && sub != "" && (name == "uploadpack" || name == "receivepack"):
 		return "runs a program for local remotes"
-	case section == "gpg" && name == "program":
+	case section == "gpg":
 		return "runs a program when signing commits"
 	}
-	return ""
+	return "is not on the list of settings BegBegLatex allows in a repository"
 }
 
 func (c *client) requireRepo(ctx context.Context, dir string) error {
@@ -222,7 +269,7 @@ func (c *client) Status(ctx context.Context, dir string) (Status, error) {
 	if err != nil || !ok {
 		return Status{}, err
 	}
-	out, err := c.run(ctx, dir, localTimeout, "status", "--porcelain=v1", "--branch", "-z", "--untracked-files=all")
+	out, err := c.run(ctx, dir, localTimeout, "status", "--porcelain=v1", "--branch", "-z", "--untracked-files=all", "--ignore-submodules=all")
 	if err != nil {
 		return Status{}, err
 	}
@@ -300,10 +347,18 @@ func (c *client) Init(ctx context.Context, dir string) (Status, error) {
 var ignoreLines = []string{".begbeg/", ".~begbeg-*"}
 
 // ensureIgnore adds the app's metadata folder to .gitignore, keeping what is already there.
+// A link is refused: the write would land wherever it points.
 func ensureIgnore(dir string) error {
 	p := filepath.Join(dir, ".gitignore")
-	data, err := os.ReadFile(p)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	var data []byte
+	if fi, err := os.Lstat(p); err == nil {
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%w: .gitignore is not a regular file", project.ErrInvalid)
+		}
+		if data, err = os.ReadFile(p); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	have := map[string]bool{}
@@ -323,7 +378,7 @@ func ensureIgnore(dir string) error {
 		data = append(data, '\n')
 	}
 	data = append(data, strings.Join(add, "\n")+"\n"...)
-	return os.WriteFile(p, data, 0o644)
+	return fsutil.WriteFileAtomic(p, data, 0o644)
 }
 
 func (c *client) Commit(ctx context.Context, dir, message string) (string, error) {
@@ -434,5 +489,5 @@ func (c *client) Pull(ctx context.Context, dir string) (string, error) {
 	if err := c.requireRepo(ctx, dir); err != nil {
 		return "", err
 	}
-	return c.run(ctx, dir, remoteTimeout, "pull", "--ff-only")
+	return c.run(ctx, dir, remoteTimeout, "pull", "--ff-only", "--no-recurse-submodules")
 }

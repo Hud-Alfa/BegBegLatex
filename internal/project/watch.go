@@ -3,6 +3,7 @@ package project
 import (
 	"io/fs"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -21,7 +22,8 @@ type watcher struct {
 	stop chan struct{}
 }
 
-// CompileQuiet is how long after a compile the watcher still ignores changes for onChange.
+// CompileQuiet is how long after a compile the watcher holds back onChange. Engine outputs
+// seen in that window are dropped; any other change fires one onChange once it is over.
 const CompileQuiet = time.Second
 
 func (s *store) SetCompiling(id string, running bool) {
@@ -99,6 +101,9 @@ func scan(root string) map[string]fileState {
 func (s *store) poll(id, root string, stop <-chan struct{}, prev map[string]fileState) {
 	t := time.NewTicker(s.pollInterval)
 	defer t.Stop()
+	// deferred is set when a real edit arrived while a compile was running or had just ended;
+	// it turns into one onChange once the quiet window is over.
+	deferred := false
 	for {
 		select {
 		case <-stop:
@@ -130,19 +135,28 @@ func (s *store) poll(id, root string, stop <-chan struct{}, prev map[string]file
 				external = append(external, p)
 			}
 		}
-		if len(external) == 0 {
-			continue
+		quiet := s.compileQuiet(id)
+		fire := false
+		if !quiet && deferred {
+			fire, deferred = true, false
 		}
-		select {
-		case <-stop:
-			return // removed while scanning
-		default:
+		if len(external) > 0 {
+			select {
+			case <-stop:
+				return // removed while scanning
+			default:
+			}
+			sort.Strings(external)
+			if s.bus != nil {
+				s.bus.Publish(events.Event{Type: events.TypeFS, ProjectID: id, Paths: external})
+			}
+			if !quiet {
+				fire = true
+			} else if slices.ContainsFunc(external, func(p string) bool { return !isEngineOutput(p) }) {
+				deferred = true
+			}
 		}
-		sort.Strings(external)
-		if s.bus != nil {
-			s.bus.Publish(events.Event{Type: events.TypeFS, ProjectID: id, Paths: external})
-		}
-		if !s.compileQuiet(id) {
+		if fire {
 			s.onChange(id)
 		}
 	}
@@ -166,6 +180,38 @@ func isBuildOutput(rel, job string) bool {
 	ext := rel[len(job):]
 	for _, e := range buildExts {
 		if strings.EqualFold(ext, e) {
+			return true
+		}
+	}
+	return false
+}
+
+// engineExts are files packages write next to the sources while a compile runs (minted,
+// pythontex, tikz externalize, pgfplots, gnuplottex, \write18 helpers), under any job name.
+var engineExts = []string{
+	".pyg", ".pygtex", ".pygstyle", ".pytxcode", ".md5", ".dpth", ".dep", ".gnuplot", ".table",
+	".w18", ".cpt", ".mps", ".auxlock", ".listing", ".figlist", ".makefile",
+}
+
+// engineDirs are folders such packages create in the project.
+var engineDirs = []string{"_minted", "pythontex-files-", "svg-inkscape"}
+
+// isEngineOutput reports whether a change seen during a compile is the engine's own write.
+// Later compiles rewrite these files, so they are matched by name rather than by whether this
+// compile created them; a hand edit to one of them during a compile is the price of that.
+func isEngineOutput(rel string) bool {
+	for _, seg := range strings.Split(rel, "/") {
+		for _, d := range engineDirs {
+			if strings.HasPrefix(strings.ToLower(seg), d) {
+				return true
+			}
+		}
+	}
+	name := strings.ToLower(path.Base(rel))
+	for _, e := range slices.Concat(buildExts, engineExts) {
+		// A PDF may be a figure the user just dropped in; an externalized one only costs an
+		// extra compile, as externalize skips figures whose .md5 is unchanged.
+		if e != ".pdf" && strings.HasSuffix(name, e) {
 			return true
 		}
 	}

@@ -41,9 +41,18 @@ func (s *Server) pdf(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	p, buildID, ok := s.d.Scheduler.LastPDF(id)
-	if !ok {
-		return errNotFound("no PDF has been built yet")
+	var p, buildID string
+	if v := r.URL.Query().Get("v"); v != "" {
+		var ok bool
+		if p, ok = s.d.Scheduler.BuildPDF(id, v); !ok {
+			return errNotFound("build " + strconv.Quote(v) + " is no longer kept")
+		}
+		buildID = v
+	} else {
+		var ok bool
+		if p, buildID, ok = s.d.Scheduler.LastPDF(id); !ok {
+			return errNotFound("no PDF has been built yet")
+		}
 	}
 	f, err := os.Open(p)
 	if err != nil {
@@ -84,6 +93,8 @@ func (s *Server) compileStatus(w http.ResponseWriter, r *http.Request) error {
 		"buildId":    st.BuildID,
 		"durationMs": st.DurationMs,
 		"counts":     st.Counts,
+		// Empty until a build succeeded; /pdf?v= takes it.
+		"lastGoodBuildId": st.LastGoodBuildID,
 	})
 	return nil
 }

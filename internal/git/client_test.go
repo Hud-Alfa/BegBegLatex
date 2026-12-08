@@ -132,9 +132,14 @@ func TestPushPullFastForward(t *testing.T) {
 	c.Init(ctx, dir)
 	os.WriteFile(filepath.Join(dir, "main.tex"), []byte("x"), 0o644)
 	c.Commit(ctx, dir, "one")
-	// A local path is not an allowed remote URL, so add it with git directly.
-	if out, err := exec.Command("git", "-C", dir, "remote", "add", "origin", bare).CombinedOutput(); err != nil {
-		t.Fatalf("%s", out)
+	// A local path is not an allowed remote URL in the repository config, so the remote comes
+	// from the environment, which is the user's own.
+	for k, v := range map[string]string{
+		"GIT_CONFIG_COUNT": "2",
+		"GIT_CONFIG_KEY_0": "remote.origin.url", "GIT_CONFIG_VALUE_0": bare,
+		"GIT_CONFIG_KEY_1": "remote.origin.fetch", "GIT_CONFIG_VALUE_1": "+refs/heads/*:refs/remotes/origin/*",
+	} {
+		t.Setenv(k, v)
 	}
 	if out, err := c.Push(ctx, dir); err != nil {
 		t.Fatalf("push: %v\n%s", err, out)
@@ -174,6 +179,15 @@ func TestUnsafeRepoConfigRefused(t *testing.T) {
 		{"includeIf.gitdir:/.path", "../evil.cfg"},
 		{"remote.origin.uploadpack", "touch pwned"},
 		{"gpg.program", "touch pwned"},
+		{"gpg.ssh.defaultKeyCommand", "touch pwned"},
+		{"commit.gpgSign", "true"},
+		{"submodule.lib.update", "!touch pwned"},
+		{"diff.external", "touch pwned"},
+		{"core.pager", "touch pwned"},
+		{"core.fsmonitor", "touch pwned"},
+		{"remote.origin.url", "ext::sh -c touch% pwned"},
+		{"branch.main.remote", "/tmp/elsewhere"},
+		{"extensions.worktreeConfig", "true"},
 	}
 	for _, kv := range cases {
 		t.Run(kv[0], func(t *testing.T) {
@@ -200,8 +214,65 @@ func TestHarmlessRepoConfigAccepted(t *testing.T) {
 	gitIn(t, dir, "init")
 	gitIn(t, dir, "config", "core.autocrlf", "false")
 	gitIn(t, dir, "config", "user.name", "Ada")
+	gitIn(t, dir, "remote", "add", "origin", "https://github.com/a/b.git")
+	gitIn(t, dir, "config", "branch.main.remote", "origin")
+	gitIn(t, dir, "config", "branch.main.merge", "refs/heads/main")
 	if st, err := c.Status(context.Background(), dir); err != nil || !st.IsRepo {
 		t.Fatalf("status: %+v %v", st, err)
+	}
+}
+
+// Keys in config.worktree are checked like the repository's own config.
+func TestWorktreeConfigRefused(t *testing.T) {
+	c, dir := newRepoClient(t)
+	gitIn(t, dir, "init")
+	gitIn(t, dir, "config", "extensions.worktreeConfig", "true")
+	gitIn(t, dir, "config", "--worktree", "core.sshCommand", "touch pwned")
+	_, err := c.Status(context.Background(), dir)
+	if !errors.Is(err, ErrUnsafeConfig) {
+		t.Fatalf("status: %v", err)
+	}
+}
+
+// The user's own signing setup must not run a program when the app commits.
+func TestCommitDoesNotSign(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX shell")
+	}
+	c, dir := newRepoClient(t)
+	marker := filepath.Join(t.TempDir(), "ran")
+	global := filepath.Join(t.TempDir(), "gitconfig")
+	cfg := "[commit]\n\tgpgsign = true\n[gpg]\n\tformat = ssh\n[gpg \"ssh\"]\n\tdefaultKeyCommand = touch " + marker + "\n"
+	os.WriteFile(global, []byte(cfg), 0o644)
+	t.Setenv("GIT_CONFIG_GLOBAL", global)
+	ctx := context.Background()
+	if _, err := c.Init(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, "main.tex"), []byte("x"), 0o644)
+	if _, err := c.Commit(ctx, dir, "one"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("signing key command ran")
+	}
+}
+
+func TestEnsureIgnoreRefusesLink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(t.TempDir(), "outside")
+	os.WriteFile(target, []byte("keep\n"), 0o644)
+	if err := os.Symlink(target, filepath.Join(dir, ".gitignore")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureIgnore(dir); !errors.Is(err, project.ErrInvalid) {
+		t.Fatalf("ensureIgnore: %v", err)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "keep\n" {
+		t.Fatalf("link target written: %q", b)
 	}
 }
 

@@ -17,6 +17,8 @@ func TestClean(t *testing.T) {
 		{"ab:c.tex", "ab:c.tex", "darwin"},
 		{"trailing.", "trailing.", "darwin"},
 		{"console.tex", "console.tex", "windows"},
+		{"notes~draft.tex", "notes~draft.tex", "windows"},
+		{"BEGBEG~1/x.tex", "BEGBEG~1/x.tex", "darwin"},
 	}
 	for _, c := range ok {
 		got, err := clean(c.in, false, c.goos)
@@ -42,6 +44,8 @@ func TestClean(t *testing.T) {
 		{".git/config", "darwin"},
 		{"sub/.GIT/hooks/pre-commit", "windows"},
 		{"GIT~1/config", "windows"},
+		{"BEGBEG~1/project.json", "windows"},
+		{"sub/PAPER~12.TEX", "windows"},
 		{"a\x00b", "darwin"},
 		{".. /x", "windows"},
 		{"x/..../y", "windows"},

@@ -23,21 +23,31 @@ import (
 )
 
 // A good build is served from copies named after its build ID in the build dir:
-// <buildId>.pdf and <buildId>.synctex.gz. Every build gets new files, because Windows cannot
-// replace a file the server is still sending. The current and the previous build are kept,
-// and currentName holds the current build's ID for the next session.
-const currentName = "current"
+// .served-<buildId>.pdf and .served-<buildId>.synctex.gz. Every build gets new files, because
+// Windows cannot replace a file the server is still sending. The current and the previous
+// build are kept, and currentName holds the current build's ID for the next session. The
+// prefix keeps the copies apart from engine outputs: a main named chapter-1.tex writes
+// chapter-1.pdf to the same folder.
+const (
+	currentName  = "current"
+	servedPrefix = ".served-"
+)
 
-var servedRE = regexp.MustCompile(`^([0-9a-z]+-[0-9]+)\.(pdf|synctex\.gz)$`)
+var (
+	buildIDRE = regexp.MustCompile(`^[0-9a-z]+-[0-9]+$`)
+	servedRE  = regexp.MustCompile(`^\.served-([0-9a-z]+-[0-9]+)\.(pdf|synctex\.gz)$`)
+)
 
 // legacyServed are the served copies older versions kept; they are removed with the first
 // new build.
 var legacyServed = []string{"last.pdf", "last.synctex.gz"}
 
-func servedPDF(outDir, buildID string) string { return filepath.Join(outDir, buildID+".pdf") }
+func servedPDF(outDir, buildID string) string {
+	return filepath.Join(outDir, servedPrefix+buildID+".pdf")
+}
 
 func servedSynctex(outDir, buildID string) string {
-	return filepath.Join(outDir, buildID+".synctex.gz")
+	return filepath.Join(outDir, servedPrefix+buildID+".synctex.gz")
 }
 
 // maxWaitFactor bounds the debounce: someone typing without pause still gets a fast pass
@@ -156,7 +166,7 @@ func (s *scheduler) setQueued(id string, st *projState) {
 	}
 	st.beforeQueue = st.status
 	st.status.State = StateQueued
-	s.publish(id, st.status, "")
+	s.publish(id, st, "")
 }
 
 // unqueue drops a queued compile. The status goes back to the last finished build, or to an
@@ -170,7 +180,7 @@ func (s *scheduler) unqueue(id string, st *projState, msg string) {
 	if st.status.State != StateDone && st.status.State != StateError {
 		st.status.State = StateError
 	}
-	s.publish(id, st.status, msg)
+	s.publish(id, st, msg)
 }
 
 // arm (re)starts the project's single timer. The generation check makes a timer that fired
@@ -256,7 +266,7 @@ func (s *scheduler) start(id string, st *projState, full bool, p prefs.Prefs) {
 	}
 	st.running, st.cancel, st.stopped, st.dirty = true, cancel, false, false
 	st.status = Status{State: StateRunning, Phase: phase, BuildID: buildID, Counts: st.status.Counts}
-	s.publish(id, st.status, "")
+	s.publish(id, st, "")
 	sweep := !st.swept
 	st.swept = true
 	s.wg.Add(1)
@@ -270,6 +280,11 @@ func (s *scheduler) run(ctx context.Context, id, buildID string, phase Phase, fo
 	res, outDir, err := s.build(ctx, id, buildID, phase, focus, sweep)
 	s.store.SetCompiling(id, false)
 	dur := time.Since(begin).Milliseconds()
+	// After a failure the last good build may be one a previous session left.
+	var diskGood string
+	if outDir != "" {
+		diskGood, _ = readCurrent(outDir)
+	}
 
 	p := s.prefs()
 	s.mu.Lock()
@@ -305,8 +320,10 @@ func (s *scheduler) run(ctx context.Context, id, buildID string, phase Phase, fo
 	st.status = Status{State: state, Phase: phase, BuildID: buildID, DurationMs: dur, Counts: countEntries(res.Entries)}
 	if state == StateDone {
 		st.pdf, st.pdfBuild = servedPDF(outDir, buildID), buildID
+	} else if st.pdf == "" && diskGood != "" {
+		st.pdf, st.pdfBuild = servedPDF(outDir, diskGood), diskGood
 	}
-	s.publish(id, st.status, msg)
+	s.publish(id, st, msg)
 
 	if s.closed {
 		return
@@ -391,13 +408,28 @@ func readCurrent(outDir string) (string, bool) {
 		return "", false
 	}
 	id := strings.TrimSpace(string(b))
-	if m := servedRE.FindStringSubmatch(id + ".pdf"); m == nil || m[1] != id {
+	if !buildIDRE.MatchString(id) {
 		return "", false
 	}
-	if _, ok := fsutil.RegularFile(servedPDF(outDir, id)); !ok {
+	if _, ok := fsutil.RegularFile(servedPDF(outDir, id)); !ok && !migrateServed(outDir, id) {
 		return "", false
 	}
 	return id, true
+}
+
+// migrateServed renames the unprefixed copies an older version served for id.
+func migrateServed(outDir, id string) bool {
+	old := filepath.Join(outDir, id+".pdf")
+	if _, ok := fsutil.RegularFile(old); !ok {
+		return false
+	}
+	if err := os.Rename(old, servedPDF(outDir, id)); err != nil {
+		return false
+	}
+	if _, ok := fsutil.RegularFile(filepath.Join(outDir, id+".synctex.gz")); ok {
+		os.Rename(filepath.Join(outDir, id+".synctex.gz"), servedSynctex(outDir, id))
+	}
+	return true
 }
 
 // pruneServed removes served copies of every build but keep. A file still being sent may
@@ -466,12 +498,15 @@ func (s *scheduler) Stop(id string) {
 }
 
 func (s *scheduler) Status(id string) Status {
+	_, good, _ := s.LastPDF(id)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if st := s.projects[id]; st != nil {
-		return st.status
+	st := Status{State: StateIdle}
+	if ps := s.projects[id]; ps != nil {
+		st = ps.status
 	}
-	return Status{State: StateIdle}
+	st.LastGoodBuildID = good
+	return st
 }
 
 // LastPDF returns <build dir>/<buildId>.pdf of the last good build. The file is never
@@ -493,6 +528,23 @@ func (s *scheduler) LastPDF(id string) (string, string, bool) {
 		return servedPDF(outDir, build), build, true
 	}
 	return "", "", false
+}
+
+// BuildPDF returns the PDF of buildID while it is still kept: the current and the previous
+// good build.
+func (s *scheduler) BuildPDF(id, buildID string) (string, bool) {
+	if !buildIDRE.MatchString(buildID) {
+		return "", false
+	}
+	dir, err := s.store.Dir(id)
+	if err != nil {
+		return "", false
+	}
+	p := servedPDF(buildDir(dir), buildID)
+	if _, ok := fsutil.RegularFile(p); !ok {
+		return "", false
+	}
+	return p, true
 }
 
 // servedBuild returns the build dir and ID of the last good build, this session or before.
@@ -627,10 +679,14 @@ func (s *scheduler) Close() {
 	s.wg.Wait()
 }
 
-func (s *scheduler) publish(id string, st Status, msg string) {
+// publish sends the project's status as a compile event. Caller holds s.mu.
+func (s *scheduler) publish(id string, ps *projState, msg string) {
+	ps.status.LastGoodBuildID = ps.pdfBuild
+	st := ps.status
 	c := st.Counts
 	s.bus.Publish(events.Event{
 		Type: events.TypeCompile, ProjectID: id, State: string(st.State), Phase: string(st.Phase),
-		BuildID: st.BuildID, DurationMs: st.DurationMs, Counts: &c, Message: msg,
+		BuildID: st.BuildID, LastGoodBuildID: st.LastGoodBuildID, DurationMs: st.DurationMs,
+		Counts: &c, Message: msg,
 	})
 }

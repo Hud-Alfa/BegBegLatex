@@ -121,6 +121,11 @@ func (f *fakeScheduler) CompileNow(_ string, full bool) {
 
 func (f *fakeScheduler) LastPDF(string) (string, string, bool) { return f.pdf, "b7", f.pdf != "" }
 
+// BuildPDF keeps b6 and b7, like the real scheduler keeps the current and the previous build.
+func (f *fakeScheduler) BuildPDF(_, build string) (string, bool) {
+	return f.pdf, f.pdf != "" && (build == "b6" || build == "b7")
+}
+
 func (f *fakeScheduler) LastResult(string) (compile.Result, bool) {
 	return compile.Result{Log: "raw log", Entries: []compile.LogEntry{{Level: "error", File: "main.tex", Line: 3, Message: "Undefined control sequence"}}}, true
 }
@@ -274,8 +279,14 @@ func TestSessionNonceExpires(t *testing.T) {
 func TestSessionRateLimited(t *testing.T) {
 	e := newEnv(t, nil)
 	now := e.fakeClock()
-	for i := range sessionPerMin {
+	// Malformed nonces are refused without counting against the limit.
+	for range 3 * sessionPerMin {
 		if w := e.do(sessionReq("guess")); w.Code != http.StatusUnauthorized {
+			t.Fatalf("malformed nonce: %d", w.Code)
+		}
+	}
+	for i := range sessionPerMin {
+		if w := e.do(sessionReq("0123456789abcdef0123456789abcdef")); w.Code != http.StatusUnauthorized {
 			t.Fatalf("attempt %d: %d", i, w.Code)
 		}
 	}
@@ -707,6 +718,18 @@ func TestPDF(t *testing.T) {
 	if csp := w.Header().Get("Content-Security-Policy"); csp != "default-src 'none'; sandbox" {
 		t.Errorf("pdf CSP = %q", csp)
 	}
+	if b := w.Header().Get("X-BegBeg-Build"); b != "b7" {
+		t.Errorf("X-BegBeg-Build = %q", b)
+	}
+	if w := e.do(apiReq("GET", "/api/projects/p1/pdf?v=b6", nil)); w.Code != http.StatusOK || w.Header().Get("X-BegBeg-Build") != "b6" {
+		t.Errorf("previous build: %d %q", w.Code, w.Header().Get("X-BegBeg-Build"))
+	}
+	if w := e.do(apiReq("GET", "/api/projects/p1/pdf?v=b5", nil)); w.Code != http.StatusNotFound {
+		t.Errorf("pruned build: status %d", w.Code)
+	}
+	if w := e.do(apiReq("GET", "/api/projects/p1/pdf", nil)); w.Code != http.StatusOK || w.Header().Get("X-BegBeg-Build") != "b7" {
+		t.Errorf("latest: %d %q", w.Code, w.Header().Get("X-BegBeg-Build"))
+	}
 }
 
 func TestGitRemoteRejectsOptionsAndExt(t *testing.T) {
@@ -834,7 +857,7 @@ func TestCompileStatus(t *testing.T) {
 		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &m) != nil {
 			t.Fatalf("status: %d %s", w.Code, w.Body)
 		}
-		for _, k := range []string{"state", "phase", "buildId", "durationMs", "counts"} {
+		for _, k := range []string{"state", "phase", "buildId", "durationMs", "counts", "lastGoodBuildId"} {
 			if _, ok := m[k]; !ok {
 				t.Fatalf("status lacks %q: %v", k, m)
 			}
@@ -844,10 +867,10 @@ func TestCompileStatus(t *testing.T) {
 	if m := get(); m["state"] != "idle" {
 		t.Errorf("before first build: %v", m)
 	}
-	e.sched.status = compile.Status{State: compile.StateDone, Phase: compile.PhaseFull, BuildID: "b9", DurationMs: 310, Counts: events.Counts{Errors: 2}}
+	e.sched.status = compile.Status{State: compile.StateError, Phase: compile.PhaseFull, BuildID: "b9", DurationMs: 310, Counts: events.Counts{Errors: 2}, LastGoodBuildID: "b8"}
 	m := get()
 	counts, _ := m["counts"].(map[string]any)
-	if m["state"] != "done" || m["phase"] != "full" || m["buildId"] != "b9" || m["durationMs"] != 310.0 || counts["errors"] != 2.0 {
+	if m["state"] != "error" || m["phase"] != "full" || m["buildId"] != "b9" || m["lastGoodBuildId"] != "b8" || m["durationMs"] != 310.0 || counts["errors"] != 2.0 {
 		t.Errorf("after build: %v", m)
 	}
 	if w := e.do(apiReq("GET", "/api/projects/nope/status", nil)); w.Code != http.StatusNotFound {

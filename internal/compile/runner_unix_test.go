@@ -424,3 +424,33 @@ func waitUntil(t *testing.T, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// latexmk passes file names through the shell, so names that would expand there are refused
+// before it runs.
+func TestLatexmkRefusesShellCharacters(t *testing.T) {
+	f := newRunnerFixture(t, fakeLatexmk)
+	s := project.DefaultSettings()
+	s.Engine = project.EngineLatexmk
+	for _, main := range []string{"a`touch pwned`.tex", "sub$(id)/main.tex", "x;y.tex", "it's.tex", "a\x01.tex"} {
+		job := f.job(PhaseFull, s)
+		job.MainFile = main
+		res, err := latexmkRunner{path: f.bin}.Run(context.Background(), job)
+		if err != nil || res.OK || len(res.Entries) != 1 || !strings.Contains(res.Entries[0].Message, "Tectonic") {
+			t.Errorf("%q: %+v %v", main, res, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(f.rec, "args")); err == nil {
+		t.Fatal("latexmk ran")
+	}
+
+	// An unsafe focus file only turns focus mode off.
+	os.WriteFile(filepath.Join(f.proj, "chapters", "a;b.tex"), []byte("x"), 0o644)
+	s.FocusMode = true
+	job := f.job(PhaseFull, s)
+	job.FocusFile = "chapters/a;b.tex"
+	res, err := latexmkRunner{path: f.bin}.Run(context.Background(), job)
+	if err != nil || !res.OK || strings.Contains(f.recorded(t, "args"), "a;b") {
+		t.Fatalf("focus: %+v %v\n%s", res, err, f.recorded(t, "args"))
+	}
+	expect(t, res.Entries, "Focus mode skipped", levelInfo, "", 0)
+}

@@ -8,6 +8,7 @@ import (
 	"image/color"
 	"image/png"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -119,6 +120,93 @@ func TestE2ETectonic(t *testing.T) {
 		t.Fatalf("inverse of line %d: %+v %v", line, pos, err)
 	}
 	t.Logf("durations: first full %d ms, fast %d ms, warm full %d ms", cold.DurationMs, fast.DurationMs, warm.DurationMs)
+}
+
+// TestE2ELatexmk compiles with a TeX Live latexmk, if one is installed, under kpathsea's
+// paranoid mode: bibliographies through bibtex and biber, with the main file at the root and
+// in a subfolder, plus a draft pass that goes through -usepretex.
+func TestE2ELatexmk(t *testing.T) {
+	bin, err := exec.LookPath("latexmk")
+	if err != nil {
+		t.Skip("latexmk not installed")
+	}
+	const bib = `@book{knuth, author={Donald Knuth}, title={The TeXbook}, year={1984}, publisher={Addison-Wesley}}
+`
+	const bibtexDoc = `\documentclass{article}
+\begin{document}
+See \cite{knuth} and Section~\ref{sec:a}.
+\section{A}\label{sec:a}
+\bibliographystyle{plain}
+\bibliography{refs}
+\end{document}
+`
+	const biberDoc = `\documentclass{article}
+\usepackage[backend=biber]{biblatex}
+\addbibresource{refs.bib}
+\begin{document}
+See \cite{knuth}.
+\printbibliography
+\end{document}
+`
+	cases := []struct {
+		name, main, doc, bibcmd string
+		draft                   bool
+	}{
+		{"bibtex", "main.tex", bibtexDoc, "auto", false},
+		{"bibtex in a subfolder", "paper/main.tex", bibtexDoc, "bibtex", false},
+		{"draft", "main.tex", bibtexDoc, "auto", true},
+		{"biber", "main.tex", biberDoc, "biber", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if c.bibcmd == "biber" {
+				if _, err := exec.LookPath("biber"); err != nil {
+					t.Skip("biber not installed")
+				}
+			}
+			proj := t.TempDir()
+			main := filepath.Join(proj, filepath.FromSlash(c.main))
+			os.MkdirAll(filepath.Dir(main), 0o755)
+			os.WriteFile(main, []byte(c.doc), 0o644)
+			os.WriteFile(filepath.Join(filepath.Dir(main), "refs.bib"), []byte(bib), 0o644)
+			s := project.DefaultSettings()
+			s.MainFile, s.Engine, s.Bibcmd, s.Draft = c.main, project.EngineLatexmk, c.bibcmd, c.draft
+			job := Job{ProjectDir: proj, MainFile: c.main, Settings: s, Phase: PhaseFull, OutDir: buildDir(proj)}
+			res, err := latexmkRunner{path: bin}.Run(t.Context(), job)
+			if err != nil || !res.OK || countEntries(res.Entries).Errors > 0 {
+				t.Fatalf("%v %+v\n%s", err, res.Entries, tail(res.Log))
+			}
+			for _, e := range res.Entries {
+				if strings.Contains(e.Message, "undefined") || strings.Contains(e.Message, "Citation") {
+					t.Fatalf("unresolved: %+v\n%s", e, tail(res.Log))
+				}
+			}
+			if res.SynctexPath == "" {
+				t.Error("no SyncTeX")
+			}
+			if bbl, _ := os.ReadFile(filepath.Join(job.OutDir, "main.bbl")); !strings.Contains(string(bbl), "TeXbook") {
+				t.Errorf("bibliography not built: %q", bbl)
+			}
+			if c.draft && !strings.Contains(res.Log, "draft") {
+				t.Errorf("draft option not seen in the log")
+			}
+		})
+	}
+
+	// A file name that would run a command if latexmk handed it to the shell unchecked.
+	proj := t.TempDir()
+	evil := "a`touch " + filepath.ToSlash(filepath.Join(proj, "pwned")) + "`.tex"
+	os.MkdirAll(filepath.Dir(filepath.Join(proj, evil)), 0o755)
+	os.WriteFile(filepath.Join(proj, evil), []byte(bibtexDoc), 0o644)
+	s := project.DefaultSettings()
+	s.Engine = project.EngineLatexmk
+	res, err := latexmkRunner{path: bin}.Run(t.Context(), Job{ProjectDir: proj, MainFile: evil, Settings: s, Phase: PhaseFull, OutDir: buildDir(proj)})
+	if err != nil || res.OK {
+		t.Fatalf("unsafe name compiled: %+v %v", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(proj, "pwned")); err == nil {
+		t.Fatal("command in the file name ran")
+	}
 }
 
 func copyTemplate(t *testing.T, dst string) {
