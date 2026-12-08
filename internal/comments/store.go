@@ -3,6 +3,7 @@ package comments
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"unicode/utf8"
@@ -32,15 +33,27 @@ func NewStore(projects project.Store) Store {
 	return &store{projects: projects}
 }
 
-func filePath(projectDir string) string {
-	return filepath.Join(projectDir, paths.Reserved, fileName)
+// readPath returns comments.json only when .begbeg is a real folder and the file is a
+// regular file, so a planted link is never read.
+func readPath(projectDir string) (string, bool) {
+	dir := filepath.Join(projectDir, paths.Reserved)
+	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
+		return "", false
+	}
+	p := filepath.Join(dir, fileName)
+	_, ok := fsutil.RegularFile(p)
+	return p, ok
 }
 
 func (s *store) List(projectDir string) ([]Comment, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var list []Comment
-	if _, err := fsutil.ReadJSON(filePath(projectDir), &list); err != nil {
+	p, ok := readPath(projectDir)
+	if !ok {
+		return []Comment{}, nil
+	}
+	if _, err := fsutil.ReadJSON(p, &list); err != nil {
 		// An unreadable file is treated as empty rather than locking the review panel; the next
 		// save replaces it.
 		if _, ok := err.(*json.SyntaxError); ok {
@@ -89,7 +102,12 @@ func (s *store) Save(projectDir string, list []Comment) ([]Comment, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := fsutil.WriteFileAtomic(filePath(projectDir), append(data, '\n'), 0o644); err != nil {
+	meta, err := paths.MetaDir(projectDir)
+	if err != nil {
+		return nil, err
+	}
+	// The atomic write renames over the target, so a link left at comments.json is replaced, not followed.
+	if err := fsutil.WriteFileAtomic(filepath.Join(meta, fileName), append(data, '\n'), 0o644); err != nil {
 		return nil, err
 	}
 	return list, nil

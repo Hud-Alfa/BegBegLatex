@@ -72,3 +72,37 @@ func TestCorruptFileReadsAsEmpty(t *testing.T) {
 		t.Errorf("list = %v %v", list, err)
 	}
 }
+
+func TestCommentsSymlinkNotFollowed(t *testing.T) {
+	s := NewStore(nil)
+	dir := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "secret.json")
+	os.WriteFile(outside, []byte(`[{"id":"x","type":"comment","file":"a.tex"}]`), 0o644)
+	os.MkdirAll(filepath.Join(dir, ".begbeg"), 0o755)
+	link := filepath.Join(dir, ".begbeg", "comments.json")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if list, err := s.List(dir); err != nil || len(list) != 0 {
+		t.Fatalf("list through link = %+v %v", list, err)
+	}
+	if _, err := s.Save(dir, []Comment{{ID: "c1", Type: "comment", File: "a.tex"}}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(outside); !strings.Contains(string(b), `"x"`) || strings.Contains(string(b), "c1") {
+		t.Errorf("link target was modified: %s", b)
+	}
+	if list, err := s.List(dir); err != nil || len(list) != 1 {
+		t.Errorf("list after save = %+v %v", list, err)
+	}
+
+	// A planted .begbeg link is replaced by a folder, not written through.
+	dir2, away := t.TempDir(), t.TempDir()
+	os.Symlink(away, filepath.Join(dir2, ".begbeg"))
+	if _, err := s.Save(dir2, []Comment{{ID: "c1", Type: "comment", File: "a.tex"}}); err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(away); len(entries) != 0 {
+		t.Errorf("outside folder was written to: %v", entries)
+	}
+}

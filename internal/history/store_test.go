@@ -161,3 +161,40 @@ func TestSkipsLargeAndBinaryText(t *testing.T) {
 		t.Error("non-UTF-8 file was stored")
 	}
 }
+
+func TestHistorySymlinkNotFollowed(t *testing.T) {
+	s, dir := setup(t)
+	outside := t.TempDir()
+	write(t, outside, "marker.txt", "keep")
+	if err := os.Symlink(outside, filepath.Join(dir, ".begbeg", "history")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if list, err := s.List(dir); err != nil || len(list) != 0 {
+		t.Fatalf("list through link = %+v %v", list, err)
+	}
+	snap, err := s.Create(dir, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := os.ReadDir(outside)
+	if len(entries) != 1 || entries[0].Name() != "marker.txt" {
+		t.Errorf("outside folder was written to: %v", entries)
+	}
+	if fi, err := os.Lstat(filepath.Join(dir, ".begbeg", "history")); err != nil || !fi.IsDir() {
+		t.Errorf("history link was not replaced by a folder: %v", err)
+	}
+	if _, err := s.Files(dir, snap.ID); err != nil {
+		t.Errorf("snapshot unreadable after replace: %v", err)
+	}
+
+	// A snapshot folder that is itself a link is not a snapshot.
+	if err := os.Rename(filepath.Join(dir, ".begbeg", "history", snap.ID), filepath.Join(outside, snap.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, snap.ID), filepath.Join(dir, ".begbeg", "history", snap.ID)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Files(dir, snap.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("linked snapshot read: %v", err)
+	}
+}

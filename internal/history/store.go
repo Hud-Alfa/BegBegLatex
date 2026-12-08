@@ -64,8 +64,21 @@ func IsText(name string) bool {
 	return textExts[filepath.Ext(base)] || base == "latexmkrc" || base == ".latexmkrc"
 }
 
-func historyDir(projectDir string) string {
-	return filepath.Join(projectDir, paths.Reserved, "history")
+// writeDir creates .begbeg/history as plain folders; a planted link is replaced, never followed.
+func writeDir(projectDir string) (string, error) {
+	return paths.MetaDir(projectDir, "history")
+}
+
+// readDir returns the history folder only when it and .begbeg are real folders, so reads
+// never go through a link and never create anything.
+func readDir(projectDir string) (string, bool) {
+	dir := filepath.Join(projectDir, paths.Reserved)
+	for _, p := range []string{dir, filepath.Join(dir, "history")} {
+		if fi, err := os.Lstat(p); err != nil || !fi.IsDir() {
+			return "", false
+		}
+	}
+	return filepath.Join(dir, "history"), true
 }
 
 func (s *store) List(projectDir string) ([]Snapshot, error) {
@@ -76,7 +89,11 @@ func (s *store) List(projectDir string) ([]Snapshot, error) {
 
 // list returns snapshots newest first.
 func (s *store) list(projectDir string) ([]Snapshot, error) {
-	entries, err := os.ReadDir(historyDir(projectDir))
+	hist, ok := readDir(projectDir)
+	if !ok {
+		return []Snapshot{}, nil
+	}
+	entries, err := os.ReadDir(hist)
 	if errors.Is(err, fs.ErrNotExist) {
 		return []Snapshot{}, nil
 	}
@@ -89,7 +106,11 @@ func (s *store) list(projectDir string) ([]Snapshot, error) {
 			continue
 		}
 		var snap Snapshot
-		found, err := fsutil.ReadJSON(filepath.Join(historyDir(projectDir), e.Name(), metaFile), &snap)
+		meta := filepath.Join(hist, e.Name(), metaFile)
+		if _, ok := fsutil.RegularFile(meta); !ok {
+			continue
+		}
+		found, err := fsutil.ReadJSON(meta, &snap)
 		if err != nil || !found || snap.ID != e.Name() {
 			continue // half-written or hand-edited snapshot
 		}
@@ -157,7 +178,9 @@ func (s *store) prune(projectDir string, list []Snapshot) {
 			continue
 		}
 		if n++; n > MaxAuto {
-			os.RemoveAll(filepath.Join(historyDir(projectDir), snap.ID))
+			if hist, ok := readDir(projectDir); ok {
+				os.RemoveAll(filepath.Join(hist, snap.ID))
+			}
 		}
 	}
 }
@@ -173,7 +196,11 @@ func (s *store) newID() string {
 // that list ignores.
 func (s *store) write(projectDir, label string, auto bool, files map[string]string) (Snapshot, error) {
 	snap := Snapshot{ID: s.newID(), Label: label, CreatedAt: s.now().UTC().Format(time.RFC3339Nano), Auto: auto}
-	dir := filepath.Join(historyDir(projectDir), snap.ID)
+	hist, err := writeDir(projectDir)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	dir := filepath.Join(hist, snap.ID)
 	for rel, content := range files {
 		if err := fsutil.WriteFileAtomic(filepath.Join(dir, filesDir, filepath.FromSlash(rel)), []byte(content), 0o644); err != nil {
 			os.RemoveAll(dir)
@@ -238,8 +265,15 @@ func (s *store) Files(projectDir, id string) (map[string]string, error) {
 }
 
 func readFiles(projectDir, id string) (map[string]string, error) {
-	dir := filepath.Join(historyDir(projectDir), id)
-	if _, err := os.Stat(filepath.Join(dir, metaFile)); err != nil {
+	hist, ok := readDir(projectDir)
+	if !ok {
+		return nil, fmt.Errorf("%w: snapshot %q", ErrNotFound, id)
+	}
+	dir := filepath.Join(hist, id)
+	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
+		return nil, fmt.Errorf("%w: snapshot %q", ErrNotFound, id)
+	}
+	if _, ok := fsutil.RegularFile(filepath.Join(dir, metaFile)); !ok {
 		return nil, fmt.Errorf("%w: snapshot %q", ErrNotFound, id)
 	}
 	root := filepath.Join(dir, filesDir)
