@@ -1,5 +1,5 @@
 import { h, icon, iconButton, button, clear, debounce, errorMessage, randomId } from './ui/dom.js';
-import { openMenu, confirmDialog, promptDialog, stateView, toast, toastError, closeMenus } from './ui/overlay.js';
+import { openMenu, confirmDialog, promptDialog, stateView, toast, toastError, actionToast, closeMenus } from './ui/overlay.js';
 import { EditorController } from './editor/editor.js';
 import { FileTree } from './panels/file-tree.js';
 import { PdfViewer } from './panels/pdf-viewer.js';
@@ -8,7 +8,7 @@ import { OutlinePanel } from './panels/outline.js';
 import { ReviewPanel } from './panels/review.js';
 import { HistoryPanel } from './panels/history.js';
 import { GitPanel } from './panels/git.js';
-import { CompileControls, popover, compilePopoverContent, closePopover, engineBanner } from './panels/compile-ui.js';
+import { CompileControls, popover, compilePopoverContent, closePopover, engineBanner, noticeBanner } from './panels/compile-ui.js';
 import {
   wordCountDialog, SymbolPalette, figureDialog, tableDialog, citeDialog, settingsDialog, shortcutsDialog,
 } from './panels/dialogs.js';
@@ -16,13 +16,14 @@ import { buildOutline, extractLabels, parseBib, wordCount } from './lib/latex.js
 import { reanchor } from './lib/ranges.js';
 import { isChange } from './lib/track.js';
 import { isTextPath, joinPath, baseName, dirName } from './lib/paths.js';
-import { initialCompileState, reduceCompile, errorCount } from './lib/compile-status.js';
-import { downloadUrl } from './api/client.js';
+import { initialCompileState, reduceCompile, errorCount, compileNotice } from './lib/compile-status.js';
+import { createAutosave, reloadIfClean } from './lib/autosave.js';
+import { downloadBlob } from './api/client.js';
 
 const INDEX_EXT = /\.(tex|bib|sty|cls)$/i;
 const IMAGE_EXT = /\.(png|jpe?g|gif|svg|webp|bmp)$/i;
-// Short: the server debounces compiles itself, so a long client delay only adds latency.
-const SAVE_DELAY_MS = 300;
+// Browsers refuse keepalive requests once their bodies in flight exceed 64 KB in total.
+const KEEPALIVE_BUDGET = 60 * 1024;
 
 const validFileName = (v) => (/[\\:*?"<>|]/.test(v) || v.split('/').some((s) => s === '..' || s === '.' || s === '') || v.split('/')[0] === '.begbeg'
   ? 'Use a relative name without \\ : * ? " < > | or .. segments.' : null);
@@ -47,9 +48,17 @@ export class Workspace {
     this.tabs = [];
     this.active = null;
     this.binaryView = null;
-    this.dirty = new Set();
-    this.saving = new Set();
-    this.saveTimers = new Map();
+    this.saver = createAutosave({
+      write: (path, text, opts) => this.api.files.write(this.id, path, text, opts),
+      getText: (path) => this.editor?.textOf(path) ?? null,
+      onChange: () => this.renderSaveState(),
+      onError: (path, e, attempt) => { if (attempt === 1) toastError(`Could not save ${path}. Retrying`, e); },
+    });
+    // Set while the editor applies a disk version, so that change is not saved back.
+    this.applyingExternal = false;
+    this.runStart = null;
+    this.ticker = null;
+    this.resyncRun = null;
     this.review = [];
     this.tracking = localStorage.getItem(`track.${projectId}`) === '1';
     this.cs = initialCompileState();
@@ -103,7 +112,9 @@ export class Workspace {
     const offKey = (e) => this.onKey(e);
     window.addEventListener('keydown', offKey);
     this.disposers.push(() => window.removeEventListener('keydown', offKey));
-    this.loadExistingBuild();
+    // Fires on the first connect and every reconnect: events missed while offline are caught up.
+    this.disposers.push(this.api.events.onConnection((up) => { if (up) this.resync(); }));
+    this.resync();
     await this.loadTexts();
     const first = this.entries.find((e) => e.path === this.settings.mainFile) ? this.settings.mainFile : this.entries.find((e) => e.type === 'file' && e.path.endsWith('.tex'))?.path;
     if (first) await this.openFile(first);
@@ -111,23 +122,79 @@ export class Workspace {
     if (this.prefs.autoCompile !== false) this.requestCompile({ full: false });
   }
 
+  // Returns false, leaving everything in place, when an edit could not be saved; the caller
+  // offers Retry / Discard instead of dropping the buffer.
   async dispose() {
     closePopover();
-    await this.saveAll();
+    // Loops because an edit can land while the previous save is in flight.
+    do {
+      if (!(await this.saveAll())) return false;
+    } while (this.saver.hasUnsaved());
     this.saveReview.flush();
+    this.reindex.cancel();
+    this.onFsChange.cancel();
+    clearInterval(this.ticker);
+    this.saver.dispose();
     this.disposers.forEach((d) => d());
+    this.disposers = [];
     this.pdf?.destroy();
     this.closeBinary();
+    this.editor?.destroy();
+    return true;
   }
 
-  // The PDF and log of the previous session are shown right away, before any new compile finishes.
-  async loadExistingBuild() {
-    this.pdf.showLoading('Loading PDF');
+  hasUnsaved() {
+    return this.saver.hasUnsaved();
+  }
+
+  dirtyPaths() {
+    return this.saver.dirtyPaths();
+  }
+
+  discardUnsaved() {
+    for (const p of this.saver.dirtyPaths()) this.saver.discard(p);
+  }
+
+  // Page is unloading: send what fits in the keepalive budget. Anything larger is covered by the
+  // browser's leave-page prompt, which the caller triggers whenever hasUnsaved() is true.
+  flushForUnload() {
+    let budget = KEEPALIVE_BUDGET;
+    const enc = new TextEncoder();
+    for (const p of this.saver.dirtyPaths()) {
+      const size = enc.encode(this.editor.textOf(p) ?? '').length;
+      if (size > budget) continue;
+      budget -= size;
+      this.saver.save(p, { keepalive: true });
+    }
+  }
+
+  // Catches up with the server: compile state, log and the last good PDF. Runs on mount and after
+  // every SSE (re)connect; overlapping calls share one run.
+  resync() {
+    this.resyncRun ||= this.doResync().finally(() => { this.resyncRun = null; });
+    return this.resyncRun;
+  }
+
+  async doResync() {
+    const st = await this.api.compile.status(this.id).catch(() => null);
+    if (st && (st.state !== this.cs.state || st.buildId !== this.cs.buildId)) {
+      this.onCompileEvent({ type: 'compile', projectId: this.id, ...st }, { load: false });
+    }
+    const buildId = st?.buildId ?? null;
+    if (this.pdf.doc && (!buildId || buildId === this.shownBuildId)) return;
+    if (!this.pdf.doc) this.pdf.showLoading('Loading PDF');
     try {
-      const [bytes, log] = await Promise.all([this.api.compile.pdf(this.id), this.api.compile.log(this.id).catch(() => null)]);
-      if (log && !this.logResult) this.setLog(log);
-      if (bytes && bytes.length && !this.shownBuildId) await this.pdf.load(bytes);
-      else if (!this.pdf.doc) this.pdf.showEmpty(this.prefs.autoCompile === false ? 'No PDF yet. Press Recompile to build it.' : 'No PDF yet. The first compile starts automatically.');
+      const [bytes, log] = await Promise.all([this.api.compile.pdf(this.id, buildId ?? undefined), this.api.compile.log(this.id).catch(() => null)]);
+      if (log) this.setLog(log);
+      if (bytes && bytes.length) {
+        this.shownBuildId = buildId;
+        // Not awaited: rendering waits for animation frames, which a background tab never gets,
+        // and a later resync must not queue behind it.
+        this.pdf.load(bytes).then(() => this.renderBuildNotice());
+      } else if (!this.pdf.doc) {
+        this.pdf.showEmpty(this.prefs.autoCompile === false ? 'No PDF yet. Press Recompile to build it.' : 'No PDF yet. The first compile starts automatically.');
+      }
+      this.renderBuildNotice();
     } catch (e) {
       if (!this.pdf.doc) this.pdf.showError(`Could not load the PDF: ${errorMessage(e)}`, button('Recompile', () => this.compile()));
     }
@@ -153,18 +220,35 @@ export class Workspace {
 
   onServerEvent(ev) {
     if (ev.type === 'engine') {
-      this.pdf.setBanner(engineBanner(ev));
+      this.engineBanner = engineBanner(ev);
+      // A freshly installed engine has an empty package cache, so its first compile is slow again.
+      if (ev.state === 'ready') this.app.compiledOnce = false;
+      this.pdf.setBanner(this.engineBanner);
       return;
     }
     if (ev.projectId && ev.projectId !== this.id) return;
-    if (ev.type === 'fs') {
-      this.onFsChange();
-    } else if (ev.type === 'compile') {
-      this.cs = reduceCompile(this.cs, ev);
-      this.renderCompileState();
-      if (ev.state === 'done' || ev.state === 'error') this.afterBuild(ev);
-      else if (!this.pdf.doc) this.pdf.showLoading(ev.state === 'queued' ? 'Waiting to compile' : 'Compiling');
+    if (ev.type === 'fs') this.onFsChange();
+    else if (ev.type === 'compile') this.onCompileEvent(ev);
+  }
+
+  onCompileEvent(ev, { load = true } = {}) {
+    const wasRunning = this.cs.state === 'running';
+    this.cs = reduceCompile(this.cs, ev);
+    const running = this.cs.state === 'running';
+    if (running && !wasRunning) {
+      this.runStart = Date.now();
+      clearInterval(this.ticker);
+      this.ticker = setInterval(() => this.renderCompileState(), 1000);
+    } else if (!running && wasRunning) {
+      this.runStart = null;
+      clearInterval(this.ticker);
+      this.ticker = null;
     }
+    if (ev.state === 'done' || ev.state === 'error') this.app.compiledOnce = true;
+    this.renderCompileState();
+    if (!load) return;
+    if (ev.state === 'done' || ev.state === 'error') this.afterBuild(ev);
+    else if (!this.pdf.doc) this.pdf.showLoading(ev.state === 'queued' ? 'Waiting to compile' : 'Compiling');
   }
 
   async afterBuild(ev) {
@@ -188,7 +272,7 @@ export class Workspace {
     const entries = Array.isArray(log.entries) ? log.entries : [];
     this.logResult = {
       ok: ev ? ev.state === 'done' && !entries.some((e) => e.level === 'error') : !entries.some((e) => e.level === 'error'),
-      log: log.raw ?? log.log ?? '',
+      log: log.raw ?? '',
       entries,
     };
     this.logs.setResult(this.logResult);
@@ -197,8 +281,36 @@ export class Workspace {
   }
 
   renderCompileState() {
-    this.compileControls.update(this.cs, this.logResult?.entries);
+    const elapsedMs = this.runStart ? Date.now() - this.runStart : null;
+    this.compileControls.update(this.cs, this.logResult?.entries, { elapsedMs });
     this.el.classList.toggle('is-compiling', this.cs.state === 'running');
+    const notice = compileNotice(this.cs, { runningForMs: elapsedMs ?? 0, fresh: !this.app.compiledOnce });
+    if (notice !== this.shownNotice) {
+      this.shownNotice = notice;
+      // The engine download banner has priority; the notice only explains a silent wait.
+      if (!this.engineBanner) this.pdf.setBanner(notice ? noticeBanner(notice) : null);
+      if (notice && !this.pdf.doc) this.pdf.showLoading(notice);
+    }
+  }
+
+  renderSaveState() {
+    if (!this.statusSave) return;
+    const states = this.saver.dirtyPaths().map((p) => this.saver.status(p));
+    let text = 'All changes saved';
+    let state = 'saved';
+    if (states.some((x) => x.state === 'retrying')) {
+      state = 'retrying';
+      text = 'Not saved — retrying';
+    } else if (states.some((x) => x.state === 'saving')) {
+      state = 'saving';
+      text = 'Saving';
+    } else if (states.length) {
+      state = 'unsaved';
+      text = 'Unsaved changes';
+    }
+    if (this.statusSave.textContent !== text) this.statusSave.textContent = text;
+    this.statusSave.dataset.state = state;
+    if (this.tabBar) this.renderTabs();
   }
 
   // Errors never hide the last good PDF; they show as a badge over it.
@@ -323,7 +435,7 @@ export class Workspace {
     this.emptyHost = h('div', { class: 'editor-empty', hidden: true });
     this.paletteHost = h('div', { class: 'palette-host', hidden: true });
     this.statusPos = h('span', {});
-    this.statusSave = h('span', { role: 'status', 'aria-live': 'polite' });
+    this.statusSave = h('span', { class: 'save-status', role: 'status', 'aria-live': 'polite' });
     this.statusMode = h('span', { class: 'muted' });
     const tb = (name, label, fn) => iconButton(name, label, fn, { tabindex: '0' });
     this.formatBtns = h('div', { class: 'toolbar-group' },
@@ -470,7 +582,7 @@ export class Workspace {
         api: this.api, projectId: this.id,
         currentFiles: () => this.currentTextFiles(),
         beforeSnapshot: () => this.saveAll(),
-        onRestored: () => this.reloadFromDisk(true),
+        onRestored: () => this.reloadFromDisk(),
       });
       this.sideHost.append(this.historyPanel.el);
       this.historyPanel.refresh();
@@ -672,7 +784,9 @@ export class Workspace {
     clear(this.tabBar);
     for (const p of this.tabs) {
       const selected = p === this.active;
-      const dirty = this.dirty.has(p) || this.saving.has(p);
+      const save = this.saver.status(p).state;
+      const dirty = save !== 'saved';
+      const failed = save === 'retrying';
       const tab = h('div', { class: `tab ${selected ? 'is-active' : ''}` },
         h('button', {
           type: 'button', role: 'tab', class: 'tab-label', 'aria-selected': String(selected), tabindex: selected ? '0' : '-1', title: p,
@@ -686,14 +800,20 @@ export class Workspace {
               this.openFile(next).then(() => this.tabBar.querySelector('[aria-selected="true"]')?.focus());
             }
           },
-        }, baseName(p), dirty ? h('span', { class: 'dirty-dot', 'aria-label': 'unsaved changes', title: 'Unsaved changes' }) : null),
+        }, baseName(p), dirty ? h('span', { class: `dirty-dot ${failed ? 'is-error' : ''}`, role: 'img', 'aria-label': failed ? 'not saved, retrying' : 'unsaved changes', title: failed ? 'Not saved — retrying' : 'Unsaved changes' }) : null),
         iconButton('close', `Close ${baseName(p)}`, () => this.closeTab(p), { class: 'tab-close', tabindex: '-1' }));
       this.tabBar.append(tab);
     }
   }
 
   async closeTab(path) {
-    await this.saveFile(path);
+    if (!(await this.saveFile(path))) {
+      actionToast(`${path} could not be saved, so its tab stays open.`, [
+        { label: 'Retry', onSelect: () => this.closeTab(path) },
+        { label: 'Discard', onSelect: () => this.discardAndClose(path) },
+      ]);
+      return;
+    }
     this.tabs = this.tabs.filter((t) => t !== path);
     this.editor.close(path);
     if (this.active === path) {
@@ -704,44 +824,30 @@ export class Workspace {
     this.renderTabs();
   }
 
+  async discardAndClose(path) {
+    const ok = await confirmDialog({
+      title: `Discard edits to ${baseName(path)}?`,
+      message: `The unsaved edits to ${path} will be lost. This cannot be undone.`,
+      confirmText: 'Discard', danger: true,
+    });
+    if (!ok) return;
+    this.saver.discard(path);
+    await this.closeTab(path);
+  }
+
   onDocChange(file, state) {
     this.texts[file] = state.doc.toString();
-    this.dirty.add(file);
-    this.renderTabs();
-    this.statusSave.textContent = 'Unsaved changes';
-    clearTimeout(this.saveTimers.get(file));
-    this.saveTimers.set(file, setTimeout(() => this.saveFile(file), SAVE_DELAY_MS));
     if (INDEX_EXT.test(file)) this.reindex();
+    if (this.applyingExternal) return;
+    this.saver.touch(file);
   }
 
-  async saveFile(path) {
-    clearTimeout(this.saveTimers.get(path));
-    this.saveTimers.delete(path);
-    if (!this.dirty.has(path)) return true;
-    const text = this.editor.textOf(path);
-    if (text == null) return true;
-    this.dirty.delete(path);
-    this.saving.add(path);
-    this.statusSave.textContent = 'Saving';
-    try {
-      await this.api.files.write(this.id, path, text);
-      this.saving.delete(path);
-      if (!this.dirty.size && !this.saving.size) this.statusSave.textContent = 'All changes saved';
-      this.renderTabs();
-      return true;
-    } catch (e) {
-      this.saving.delete(path);
-      this.dirty.add(path);
-      this.statusSave.textContent = 'Save failed';
-      this.renderTabs();
-      toastError(`Could not save ${path}`, e);
-      return false;
-    }
+  saveFile(path) {
+    return this.saver.save(path);
   }
 
-  async saveAll() {
-    const results = await Promise.all([...this.dirty].map((p) => this.saveFile(p)));
-    return results.every(Boolean);
+  saveAll() {
+    return this.saver.saveAll();
   }
 
   // With auto compile on, the save itself schedules a compile on the server.
@@ -790,7 +896,11 @@ export class Workspace {
   }
 
   async applyMove(from, to) {
-    await this.saveAll();
+    // A retried save of the old path would recreate the file after the move.
+    if (!(await this.saveAll())) {
+      toastError('Could not move', { message: 'Some edits are not saved yet. Try again once they are.' });
+      return;
+    }
     try {
       await this.api.files.rename(this.id, from, to);
     } catch (e) {
@@ -798,7 +908,11 @@ export class Workspace {
       return;
     }
     const remap = (p) => (p === from ? to : p.startsWith(`${from}/`) ? to + p.slice(from.length) : p);
-    for (const p of [...this.tabs]) if (remap(p) !== p) this.editor.rename(p, remap(p));
+    for (const p of [...this.tabs]) {
+      if (remap(p) === p) continue;
+      this.editor.rename(p, remap(p));
+      this.saver.rename(p, remap(p));
+    }
     this.tabs = this.tabs.map(remap);
     if (this.active) this.active = remap(this.active);
     this.texts = Object.fromEntries(Object.entries(this.texts).map(([p, t]) => [remap(p), t]));
@@ -827,8 +941,7 @@ export class Workspace {
     }
     const gone = (p) => p === path || p.startsWith(`${path}/`);
     for (const t of this.tabs.filter(gone)) {
-      this.dirty.delete(t);
-      clearTimeout(this.saveTimers.get(t));
+      this.saver.discard(t);
       this.editor.close(t);
     }
     this.tabs = this.tabs.filter((t) => !gone(t));
@@ -884,18 +997,19 @@ export class Workspace {
   }
 
   // External change (fs watcher, git pull, history restore): refresh tree and reload clean files.
-  async reloadFromDisk(force = false) {
+  // A buffer typed into while its read was in flight keeps the typed text.
+  async reloadFromDisk() {
     await this.refreshTree();
-    for (const p of this.tabs) {
-      if (this.dirty.has(p) || this.saving.has(p) || !this.editor.has(p)) continue;
+    for (const p of [...this.tabs]) {
+      if (!this.editor.has(p)) continue;
       try {
-        const res = await this.api.files.read(this.id, p);
-        if (res.encoding !== 'utf8') continue;
-        if (force || this.editor.textOf(p) !== res.text) {
-          this.editor.replaceText(p, res.text);
+        await reloadIfClean(this.saver, p, () => this.api.files.read(this.id, p), (res) => {
+          if (res.encoding !== 'utf8' || !this.editor.has(p) || this.editor.textOf(p) === res.text) return false;
+          this.applyingExternal = true;
+          try { this.editor.replaceText(p, res.text); } finally { this.applyingExternal = false; }
           this.texts[p] = res.text;
-          this.dirty.delete(p);
-        }
+          return true;
+        });
       } catch {
         // File vanished; refreshTree already reflects it.
       }
@@ -935,17 +1049,26 @@ export class Workspace {
     this.editor.setDiagnostics(path, entries);
   }
 
-  downloadPdf() {
-    const url = this.pdf.doc ? this.api.compile.pdfUrl(this.id, this.cs.lastGoodBuildId || this.shownBuildId || undefined) : null;
-    if (!url) { toast('There is no PDF to download yet.', 'info'); return; }
-    downloadUrl(url, `${this.project.name}.pdf`);
+  async downloadPdf() {
+    if (!this.pdf.doc) { toast('There is no PDF to download yet.', 'info'); return; }
+    try {
+      const bytes = await this.api.compile.pdf(this.id, this.cs.lastGoodBuildId || this.shownBuildId || undefined);
+      if (!bytes?.length) { toast('There is no PDF to download yet.', 'info'); return; }
+      downloadBlob(new Blob([bytes], { type: 'application/pdf' }), `${this.project.name}.pdf`);
+    } catch (e) {
+      toastError('Could not download the PDF', e);
+    }
   }
 
   async exportZip() {
-    await this.saveAll();
-    const url = this.api.projects.exportUrl(this.id);
-    if (!url) { toast('Export is not available in mock mode.', 'info'); return; }
-    downloadUrl(url, `${this.project.name}.zip`);
+    if (!(await this.saveAll())) toast('Some edits are not saved yet; the zip has the last saved versions.', 'info', 7000);
+    try {
+      const blob = await this.api.projects.exportZip(this.id);
+      if (!blob) { toast('Export is not available in mock mode.', 'info'); return; }
+      downloadBlob(blob, `${this.project.name}.zip`);
+    } catch (e) {
+      toastError('Could not export the project', e);
+    }
   }
 
   async copyPath(rel) {

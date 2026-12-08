@@ -101,7 +101,11 @@ export function createMockApi({ latency = 60, compileMs = 350, engineInstalled =
   };
   let engine = engineInstalled ? 'ready' : 'missing';
   let engineInstall = null;
-  const emit = (ev) => { for (const fn of [...listeners]) fn(ev); };
+  const lastCompile = new Map();
+  const emit = (ev) => {
+    if (ev.type === 'compile') lastCompile.set(ev.projectId, ev);
+    for (const fn of [...listeners]) fn(ev);
+  };
 
   function addProject(name, files) {
     const id = `p${++seq}`;
@@ -113,7 +117,7 @@ export function createMockApi({ latency = 60, compileMs = 350, engineInstalled =
       history: [],
       comments: [],
       git: { init: false, commits: [], remote: '' },
-      build: { pdf: null, buildId: null, log: null, running: false, dirty: false, pendingFull: false, debounce: null, idle: null, blobUrl: null },
+      build: { pdf: null, buildId: null, log: null, running: false, dirty: false, pendingFull: false, debounce: null, idle: null },
     };
     for (const k of p.files.keys()) {
       const parts = k.split('/');
@@ -253,7 +257,7 @@ export function createMockApi({ latency = 60, compileMs = 350, engineInstalled =
         return summary(p);
       }),
       importZip: wrap((file) => summary(addProject((file?.name || 'Imported').replace(/\.zip$/i, ''), { 'main.tex': TEMPLATES.article }))),
-      exportUrl: () => null,
+      exportZip: wrap(() => null),
       watch: wrap((id) => { need(id).watched = true; return null; }),
       unwatch: wrap((id) => { need(id).watched = false; return null; }),
       getSettings: wrap((id) => ({ ...need(id).settings })),
@@ -327,13 +331,11 @@ export function createMockApi({ latency = 60, compileMs = 350, engineInstalled =
       run: wrap((id, { full = false } = {}) => { schedule(need(id), { full, immediate: true }); return null; }),
       stop: wrap(() => null),
       pdf: wrap((id) => { const b = need(id).build; return b.pdf ? b.pdf.slice() : null; }),
-      pdfUrl: (id) => {
-        const b = projects.get(id)?.build;
-        if (!b?.pdf) return null;
-        if (b.blobUrl) URL.revokeObjectURL(b.blobUrl);
-        b.blobUrl = URL.createObjectURL(new Blob([b.pdf], { type: 'application/pdf' }));
-        return b.blobUrl;
-      },
+      status: wrap((id) => {
+        const b = need(id).build;
+        const { state = 'idle', phase = null, durationMs = null, counts = null } = lastCompile.get(id) || {};
+        return { state, phase, buildId: b.buildId, durationMs, counts };
+      }),
       log: wrap((id) => need(id).build.log),
     },
     synctex: {

@@ -4,42 +4,61 @@ import { createHttpApi, toApiError, isTextResponse } from '../../src/renderer/ap
 const res = (status, body, headers = {}) => new Response(body, { status, statusText: status === 500 ? 'Internal Server Error' : '', headers });
 
 describe('toApiError', () => {
-  it('reads {error:{code,message}}', async () => {
-    const e = await toApiError(res(400, JSON.stringify({ error: { code: 'EINVAL', message: 'bad path' } })));
-    expect(e).toEqual({ code: 'EINVAL', message: 'bad path', status: 400 });
-  });
-
-  it('reads flat {code,message}', async () => {
+  it('reads {code,message}', async () => {
     const e = await toApiError(res(409, JSON.stringify({ code: 'ENOREPO', message: 'Not a git repository' })));
-    expect(e).toMatchObject({ code: 'ENOREPO', message: 'Not a git repository' });
+    expect(e).toEqual({ code: 'ENOREPO', message: 'Not a git repository', status: 409 });
   });
 
-  it('reads {error:"text"} and falls back to HTTP_<status>', async () => {
-    const e = await toApiError(res(403, JSON.stringify({ error: 'forbidden' })));
-    expect(e).toEqual({ code: 'HTTP_403', message: 'forbidden', status: 403 });
-  });
-
-  it('uses a plain text body as the message', async () => {
-    const e = await toApiError(res(500, 'boom\n'));
-    expect(e).toMatchObject({ code: 'HTTP_500', message: 'boom' });
-  });
-
-  it('falls back to statusText for an empty body', async () => {
-    const e = await toApiError(res(500, ''));
-    expect(e.message).toBe('Internal Server Error');
+  it('falls back to HTTP_<status> and statusText for a non-JSON body', async () => {
+    const e = await toApiError(res(500, 'boom'));
+    expect(e).toEqual({ code: 'HTTP_500', message: 'Internal Server Error', status: 500 });
   });
 });
 
 describe('createHttpApi', () => {
-  it('sends same-origin credentials and JSON bodies', async () => {
+  it('sends the session token header and JSON bodies, never a token in the URL', async () => {
     const fetchImpl = vi.fn(async () => res(200, JSON.stringify({ id: 'p1' })));
-    const api = createHttpApi({ fetchImpl });
+    const api = createHttpApi({ fetchImpl, getToken: () => 'tok' });
     expect(await api.projects.create({ name: 'A', template: 'article' })).toEqual({ id: 'p1' });
     const [url, init] = fetchImpl.mock.calls[0];
     expect(url).toBe('/api/projects');
     expect(init.method).toBe('POST');
-    expect(init.credentials).toBe('same-origin');
+    expect(init.headers['X-BegBeg-Token']).toBe('tok');
+    expect(init.credentials).toBeUndefined();
     expect(JSON.parse(init.body)).toEqual({ name: 'A', template: 'article' });
+  });
+
+  it('reports a 401 to onUnauthorized', async () => {
+    const onUnauthorized = vi.fn();
+    const api = createHttpApi({ fetchImpl: async () => res(401, JSON.stringify({ code: 'EAUTH', message: 'no' })), onUnauthorized });
+    await expect(api.app.info()).rejects.toMatchObject({ code: 'EAUTH', status: 401 });
+    expect(onUnauthorized).toHaveBeenCalledOnce();
+  });
+
+  it('marks writes as keepalive only when asked', async () => {
+    const fetchImpl = vi.fn(async () => res(204, null));
+    const api = createHttpApi({ fetchImpl, getToken: () => 't' });
+    await api.files.write('p1', 'main.tex', 'x');
+    await api.files.write('p1', 'main.tex', 'y', { keepalive: true });
+    expect(fetchImpl.mock.calls[0][1].keepalive).toBeUndefined();
+    expect(fetchImpl.mock.calls[1][1]).toMatchObject({ method: 'PUT', keepalive: true, body: 'y' });
+  });
+
+  it('downloads the PDF and export zip through fetch with the header', async () => {
+    const fetchImpl = vi.fn(async (url) => (url.includes('/pdf')
+      ? res(200, new Uint8Array([37, 80, 68, 70]), { 'content-type': 'application/pdf' })
+      : res(200, new Uint8Array([80, 75]), { 'content-type': 'application/zip' })));
+    const api = createHttpApi({ fetchImpl, getToken: () => 'tok' });
+    expect([...await api.compile.pdf('p1', 'b7')]).toEqual([37, 80, 68, 70]);
+    const zip = await api.projects.exportZip('p1');
+    expect(zip.size).toBe(2);
+    expect(fetchImpl.mock.calls.map(([u]) => u)).toEqual(['/api/projects/p1/pdf?v=b7', '/api/projects/p1/export']);
+    for (const [, init] of fetchImpl.mock.calls) expect(init.headers['X-BegBeg-Token']).toBe('tok');
+  });
+
+  it('returns the files map of a snapshot', async () => {
+    const api = createHttpApi({ fetchImpl: async () => res(200, JSON.stringify({ files: { 'main.tex': 'x' } })) });
+    expect(await api.history.files('p1', 's1')).toEqual({ 'main.tex': 'x' });
   });
 
   it('maps a network failure to ENETWORK', async () => {
@@ -48,7 +67,7 @@ describe('createHttpApi', () => {
   });
 
   it('maps a server error to {code,message}', async () => {
-    const api = createHttpApi({ fetchImpl: async () => res(404, JSON.stringify({ error: { code: 'ENOENT', message: 'no such file' } })) });
+    const api = createHttpApi({ fetchImpl: async () => res(404, JSON.stringify({ code: 'ENOENT', message: 'no such file' })) });
     await expect(api.files.tree('p1')).rejects.toEqual({ code: 'ENOENT', message: 'no such file', status: 404 });
   });
 
@@ -82,6 +101,34 @@ describe('createHttpApi', () => {
     expect(fetchImpl.mock.calls.map(([u, i]) => `${i.method} ${u}`)).toEqual(['POST /api/projects/p%201/watch', 'POST /api/projects/p%201/unwatch']);
   });
 
+  it('sends X-BegBeg-Client on watch and unwatch once the stream said hello', async () => {
+    const enc = new TextEncoder();
+    const body = new ReadableStream({
+      start(c) { c.enqueue(enc.encode('id: c9\nevent: hello\ndata: {"type":"hello","clientId":"c9"}\n\n')); },
+    });
+    const fetchImpl = vi.fn(async (u) => (u === '/api/events'
+      ? new Response(body, { status: 200 })
+      : res(204, null)));
+    const api = createHttpApi({ fetchImpl });
+    const hold = [];
+    const off = api.events.on((e) => hold.push(e));
+    await vi.waitFor(async () => {
+      await api.projects.watch('p1');
+      expect(fetchImpl.mock.calls.at(-1)[1].headers['X-BegBeg-Client']).toBe('c9');
+    });
+    await api.projects.unwatch('p1');
+    expect(fetchImpl.mock.calls.at(-1)[1].headers['X-BegBeg-Client']).toBe('c9');
+    expect(hold).toEqual([]);
+    off();
+  });
+
+  it('omits X-BegBeg-Client before a client ID is known', async () => {
+    const fetchImpl = vi.fn(async () => res(204, null));
+    const api = createHttpApi({ fetchImpl });
+    await api.projects.watch('p1');
+    expect(fetchImpl.mock.calls[0][1].headers['X-BegBeg-Client']).toBeUndefined();
+  });
+
   it('uploads files as multipart form data', async () => {
     const fetchImpl = vi.fn(async () => res(200, '[]'));
     const api = createHttpApi({ fetchImpl });
@@ -92,26 +139,27 @@ describe('createHttpApi', () => {
     expect(init.headers['Content-Type']).toBeUndefined();
   });
 
-  it('shares one EventSource and parses JSON events', () => {
-    const instances = [];
-    class FakeES {
-      constructor(url) { this.url = url; this.closed = false; instances.push(this); }
-      addEventListener() {}
-      close() { this.closed = true; }
-    }
-    const api = createHttpApi({ fetchImpl: vi.fn(), EventSourceImpl: FakeES });
+  it('shares one event stream, sends the header and parses JSON events', async () => {
+    const enc = new TextEncoder();
+    let push;
+    const body = new ReadableStream({ start(c) { push = c; } });
+    const fetchImpl = vi.fn(async () => new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+    const api = createHttpApi({ fetchImpl, getToken: () => 'tok' });
     const got = [];
+    const up = [];
     const off1 = api.events.on((e) => got.push(e));
-    const off2 = api.events.on(() => {});
-    expect(instances).toHaveLength(1);
-    expect(instances[0].url).toBe('/api/events');
-    instances[0].onmessage({ data: JSON.stringify({ type: 'compile', state: 'queued' }) });
-    instances[0].onmessage({ data: 'not json' });
-    expect(got).toEqual([{ type: 'compile', state: 'queued' }]);
+    const off2 = api.events.onConnection((v) => up.push(v));
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    const [url, init] = fetchImpl.mock.calls[0];
+    expect(url).toBe('/api/events');
+    expect(init.headers['X-BegBeg-Token']).toBe('tok');
+    push.enqueue(enc.encode('data: {"type":"compile","state":"queued"}\n\ndata: not json\n\n'));
+    await vi.waitFor(() => expect(got).toEqual([{ type: 'compile', state: 'queued' }]));
+    expect(up).toEqual([true]);
     off1();
-    expect(instances[0].closed).toBe(false);
+    expect(init.signal.aborted).toBe(false);
     off2();
-    expect(instances[0].closed).toBe(true);
+    expect(init.signal.aborted).toBe(true);
   });
 });
 

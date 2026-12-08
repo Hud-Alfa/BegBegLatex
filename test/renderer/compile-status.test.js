@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  initialCompileState, reduceCompile, statusLabel, formatDuration, sparklinePoints, HISTORY_SIZE,
+  initialCompileState, reduceCompile, statusLabel, formatDuration, sparklinePoints, HISTORY_SIZE, compileNotice, FIRST_USE_NOTICE,
 } from '../../src/renderer/lib/compile-status.js';
 
 const ev = (state, extra = {}) => ({ type: 'compile', projectId: 'p1', state, ...extra });
@@ -66,5 +66,15 @@ describe('formatting helpers', () => {
     expect(sparklinePoints([], 100, 20)).toBe('');
     const pts = sparklinePoints([0, 10], 100, 20).split(' ').map((p) => p.split(',').map(Number));
     expect(pts).toEqual([[2, 18], [98, 2]]);
+  });
+});
+
+describe('compileNotice', () => {
+  const running = { ...initialCompileState(), state: 'running' };
+  it('explains a long first compile only', () => {
+    expect(compileNotice(running, { runningForMs: 4999, fresh: true })).toBeNull();
+    expect(compileNotice(running, { runningForMs: 5000, fresh: true })).toBe(FIRST_USE_NOTICE);
+    expect(compileNotice(running, { runningForMs: 60000, fresh: false })).toBeNull();
+    expect(compileNotice({ ...running, state: 'done' }, { runningForMs: 60000, fresh: true })).toBeNull();
   });
 });

@@ -39,7 +39,8 @@ export class CompileControls {
     this.el = [h('div', { class: 'compile-group' }, this.mainBtn, this.moreBtn), this.pill, this.logsBtn];
   }
 
-  update(s, entries) {
+  // elapsedMs: how long the current compile has run, shown once it is long enough to matter.
+  update(s, entries, { elapsedMs = null } = {}) {
     this.running = s.state === 'running';
     const label = this.mainBtn.querySelector('.compile-label');
     clear(this.mainBtn).append(icon(this.running ? 'stop' : 'refresh'), label);
@@ -51,11 +52,14 @@ export class CompileControls {
 
     const { text, tone } = statusLabel(s);
     const busy = tone === 'busy';
-    clear(this.pill).append(busy ? h('span', { class: 'spinner spinner-sm', 'aria-hidden': 'true' }) : h('span', { class: 'status-dot', 'aria-hidden': 'true' }),
+    // Element.append would print a null child as the text "null".
+    clear(this.pill).append(...[busy ? h('span', { class: 'spinner spinner-sm', 'aria-hidden': 'true' }) : h('span', { class: 'status-dot', 'aria-hidden': 'true' }),
       h('span', {}, text),
-      !busy && s.durationMs != null ? h('span', { class: 'status-time' }, formatDuration(s.durationMs)) : null);
+      !busy && s.durationMs != null ? h('span', { class: 'status-time' }, formatDuration(s.durationMs)) : null,
+      busy && elapsedMs >= 5000 ? h('span', { class: 'status-time' }, formatDuration(Math.floor(elapsedMs / 1000) * 1000)) : null].filter(Boolean));
     this.pill.dataset.tone = tone;
-    this.pill.title = s.durationMs != null ? `Last compile took ${formatDuration(s.durationMs)}` : text;
+    this.pill.title = busy && elapsedMs != null ? `${text} for ${formatDuration(Math.floor(elapsedMs / 1000) * 1000)}`
+      : s.durationMs != null ? `Last compile took ${formatDuration(s.durationMs)}` : text;
 
     clear(this.badges);
     const c = { error: 0, warning: 0, badbox: 0 };
@@ -138,6 +142,13 @@ export function compilePopoverContent({ state, prefs, project, info, onPrefs, on
 }
 
 const ENGINE_DONE = new Set(['ready', 'installed', 'done', 'idle']);
+
+// Info banner over the PDF while a first compile fetches packages (no progress is reported).
+export function noticeBanner(text) {
+  return h('div', { class: 'engine-banner', role: 'status' },
+    h('span', { class: 'spinner spinner-sm', 'aria-hidden': 'true' }),
+    h('div', { class: 'engine-text' }, h('strong', {}, text)));
+}
 
 // Banner over the PDF while Tectonic is downloaded on the first compile.
 export function engineBanner(ev) {

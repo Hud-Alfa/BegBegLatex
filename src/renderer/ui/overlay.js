@@ -103,6 +103,23 @@ export function toastError(prefix, err) {
   toast(`${prefix}: ${errorMessage(err)}`, 'error', 7000);
 }
 
+// Sticky error toast with buttons; stays until an action runs or it is dismissed. Returns a close function.
+// actions: [{label, onSelect, variant?}]
+export function actionToast(message, actions) {
+  const host = document.getElementById('toasts');
+  if (!host) return () => {};
+  const close = () => t.remove();
+  const t = h('div', { class: 'toast toast-error', role: 'alert' },
+    icon('error'),
+    h('span', {}, message),
+    h('span', { class: 'toast-actions' }, actions.map((a) => h('button', {
+      type: 'button', class: 'btn btn-sm toast-action', onclick: () => { close(); a.onSelect(); },
+    }, a.label))),
+    iconButton('close', 'Dismiss notification', close));
+  host.append(t);
+  return close;
+}
+
 // Dropdown menu with arrow key navigation. items: [{label, onSelect, checked?, disabled?, shortcut?} | 'separator' | {heading}]
 export function openMenu(anchor, items, { align = 'start' } = {}) {
   closeMenus();

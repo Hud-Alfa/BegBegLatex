@@ -382,4 +382,10 @@ export class EditorController {
   focus() {
     this.view.focus();
   }
+
+  destroy() {
+    this.view.destroy();
+    this.states.clear();
+    this.current = null;
+  }
 }

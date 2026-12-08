@@ -1,7 +1,7 @@
 import { h, button, iconButton, clear, relativeTime, formatDate, errorMessage, nextId } from './ui/dom.js';
 import { openDialog, confirmDialog, promptDialog, openMenu, stateView, toast, toastError } from './ui/overlay.js';
 import { TEMPLATES } from './lib/latex-data.js';
-import { downloadUrl } from './api/client.js';
+import { downloadBlob } from './api/client.js';
 
 const validName = (v) => (v.length > 120 ? 'Keep the name under 120 characters.' : /[\\/:*?"<>|]/.test(v) ? 'The name cannot contain \\ / : * ? " < > |' : null);
 
@@ -98,10 +98,16 @@ export class Dashboard {
     ], { align: 'end' });
   }
 
-  exportZip(p) {
-    const url = this.api.projects.exportUrl(p.id);
-    if (!url) { toast('Export is not available in mock mode.', 'info'); return; }
-    downloadUrl(url, `${p.name}.zip`);
+  async exportZip(p) {
+    let blob;
+    try {
+      blob = await this.api.projects.exportZip(p.id);
+    } catch (e) {
+      toastError('Could not export the project', e);
+      return;
+    }
+    if (!blob) { toast('Export is not available in mock mode.', 'info'); return; }
+    downloadBlob(blob, `${p.name}.zip`);
   }
 
   importZip() {

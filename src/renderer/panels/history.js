@@ -43,7 +43,7 @@ function renderDiff(oldText, newText) {
       h('td', { class: 'diff-text' }, text)))));
 }
 
-// ctx: {api, projectId, currentFiles() -> Promise<{path:text}>, onRestored()}
+// ctx: {api, projectId, currentFiles() -> Promise<{path:text}>, beforeSnapshot() -> Promise<boolean>, onRestored()}
 export class HistoryPanel {
   constructor(ctx) {
     this.ctx = ctx;
@@ -160,13 +160,13 @@ export class HistoryPanel {
   async restore(entry) {
     const ok = await confirmDialog({
       title: 'Restore this version?',
-      message: `Files will be replaced with the snapshot from ${formatDate(entry.createdAt)}. A snapshot of the current state is taken first so you can go back.`,
+      message: `Files will be replaced with the snapshot from ${formatDate(entry.createdAt)}. BegBegLatex keeps a snapshot of the current state so you can go back.`,
       confirmText: 'Restore', danger: true,
     });
     if (!ok) return;
     try {
-      await this.ctx.beforeSnapshot?.();
-      await this.ctx.api.history.snapshot(this.ctx.projectId, `Before restore ${formatDate(new Date())}`);
+      // A pending edit saved after the restore would overwrite the restored file.
+      if (await this.ctx.beforeSnapshot?.() === false) throw { message: 'Some edits are not saved yet. Try again once they are.' };
       await this.ctx.api.history.restore(this.ctx.projectId, entry.id);
       toast('Version restored', 'success');
       await this.ctx.onRestored();

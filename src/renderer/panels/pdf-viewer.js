@@ -32,21 +32,27 @@ export class PdfViewer {
       onSyncForward ? iconButton('arrowRight', 'Go to PDF location of the cursor', () => onSyncForward()) : null,
     ].filter(Boolean);
 
+    this.onDownload = onDownload;
+    this.onSyncForward = onSyncForward;
+    this.onSyncBackward = onSyncBackward;
+    this.overflowBtn = iconButton('more', 'More PDF controls', () => openMenu(this.overflowBtn, this.overflowMenuItems(), { align: 'end' }), { class: 'pdf-overflow', 'aria-haspopup': 'menu' });
     this.bar = toolbar ? h('div', { class: 'toolbar pdf-toolbar', role: 'toolbar', 'aria-label': 'PDF viewer' },
       ...leading,
       leading.length ? h('span', { class: 'toolbar-spacer' }) : null,
-      ...this.syncBtns,
-      this.syncBtns.length ? h('span', { class: 'toolbar-sep' }) : null,
-      iconButton('chevronLeft', 'Previous page', () => this.goToPage(this.currentPage() - 1)),
-      this.pageInput, this.pageCount,
-      iconButton('chevronRight', 'Next page', () => this.goToPage(this.currentPage() + 1)),
-      h('span', { class: 'toolbar-sep' }),
-      iconButton('zoomOut', 'Zoom out', () => this.step(-1)),
-      this.zoomLabel,
-      iconButton('zoomIn', 'Zoom in', () => this.step(1)),
-      leading.length ? null : h('span', { class: 'toolbar-spacer' }),
-      iconButton('contrast', 'Dark PDF', () => this.setInvert(!this.invert, true), { 'aria-pressed': 'false', class: 'pdf-invert-btn' }),
-      onDownload ? iconButton('download', 'Download PDF', onDownload) : null,
+      h('div', { class: 'pdf-secondary' },
+        ...this.syncBtns,
+        this.syncBtns.length ? h('span', { class: 'toolbar-sep' }) : null,
+        iconButton('chevronLeft', 'Previous page', () => this.goToPage(this.currentPage() - 1)),
+        this.pageInput, this.pageCount,
+        iconButton('chevronRight', 'Next page', () => this.goToPage(this.currentPage() + 1)),
+        h('span', { class: 'toolbar-sep' }),
+        iconButton('zoomOut', 'Zoom out', () => this.step(-1)),
+        this.zoomLabel,
+        iconButton('zoomIn', 'Zoom in', () => this.step(1)),
+        leading.length ? null : h('span', { class: 'toolbar-spacer' }),
+        iconButton('contrast', 'Dark PDF', () => this.setInvert(!this.invert, true), { 'aria-pressed': 'false', class: 'pdf-invert-btn' }),
+        onDownload ? iconButton('download', 'Download PDF', onDownload) : null),
+      this.overflowBtn,
     ) : null;
 
     this.banner = h('div', { class: 'pdf-banner', hidden: true });
@@ -104,6 +110,7 @@ export class PdfViewer {
       standardFontDataUrl: ASSET('standard_fonts'),
       wasmUrl: ASSET('wasm'),
       enableXfa: false,
+      isEvalSupported: false,
     });
     const doc = await task.promise;
     const sizes = [];
@@ -367,6 +374,26 @@ export class PdfViewer {
     setTimeout(() => mark.remove(), 2500);
   }
 
+  // Same actions as the secondary toolbar controls, for panes too narrow to show them.
+  overflowMenuItems() {
+    const page = this.pages.length ? `Page ${this.currentPage()} of ${this.pages.length}` : 'No pages';
+    return [
+      { heading: page },
+      { label: 'Previous page', disabled: !this.pages.length, onSelect: () => this.goToPage(this.currentPage() - 1) },
+      { label: 'Next page', disabled: !this.pages.length, onSelect: () => this.goToPage(this.currentPage() + 1) },
+      ...(this.onSyncBackward || this.onSyncForward ? ['separator'] : []),
+      ...(this.onSyncBackward ? [{ label: 'Go to code location of the visible PDF', onSelect: () => this.onSyncBackward() }] : []),
+      ...(this.onSyncForward ? [{ label: 'Go to PDF location of the cursor', onSelect: () => this.onSyncForward() }] : []),
+      { heading: `Zoom (${this.zoomLabel.textContent})` },
+      { label: 'Zoom in', onSelect: () => this.step(1) },
+      { label: 'Zoom out', onSelect: () => this.step(-1) },
+      ...this.zoomMenuItems(),
+      'separator',
+      { label: 'Dark PDF', checked: this.invert, onSelect: () => this.setInvert(!this.invert, true) },
+      ...(this.onDownload ? [{ label: 'Download PDF', onSelect: () => this.onDownload() }] : []),
+    ];
+  }
+
   zoomMenuItems() {
     return [
       { label: 'Fit width', checked: this.zoom === 'fit-width', radio: true, onSelect: () => this.setZoom('fit-width') },
@@ -377,8 +404,17 @@ export class PdfViewer {
   }
 
   destroy() {
+    // Bumping the token makes any load() still awaiting pdf.js drop its result.
+    this.loadToken += 1;
     this.observer.disconnect();
     this.resizeObs.disconnect();
+    for (const p of this.pages) {
+      p.task?.cancel();
+      p.textTask?.cancel();
+    }
+    this.pages = [];
     this.task?.destroy();
+    this.task = null;
+    this.doc = null;
   }
 }

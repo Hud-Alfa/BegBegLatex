@@ -55,3 +55,13 @@ export function sparklinePoints(values, width, height, pad = 2) {
     return `${x.toFixed(1)},${y.toFixed(1)}`;
   }).join(' ');
 }
+
+export const FIRST_USE_NOTICE_MS = 5000;
+export const FIRST_USE_NOTICE = 'Downloading LaTeX packages on first use — this can take a couple of minutes';
+
+// Tectonic fetches packages during the first compile and reports no progress meanwhile, so a long
+// first compile gets an explanation. fresh: no compile has finished since the session or engine started.
+export function compileNotice(s, { runningForMs, fresh }) {
+  if (s.state !== 'running' || !fresh || runningForMs < FIRST_USE_NOTICE_MS) return null;
+  return FIRST_USE_NOTICE;
+}

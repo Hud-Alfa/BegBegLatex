@@ -1,8 +1,9 @@
-import { createApi } from './api/client.js';
+import { createHttpApi } from './api/client.js';
+import { bootSession, forgetSession } from './api/auth.js';
 import { Dashboard } from './dashboard.js';
 import { Workspace } from './workspace.js';
 import { settingsDialog, shortcutsDialog } from './panels/dialogs.js';
-import { stateView, toastError, confirmDialog } from './ui/overlay.js';
+import { stateView, toastError, confirmDialog, actionToast } from './ui/overlay.js';
 import { h, clear, errorMessage } from './ui/dom.js';
 
 const APP_NAME = 'BegBegLatex';
@@ -22,6 +23,8 @@ const app = {
   workspace: null,
   dashboard: null,
   connection: null,
+  // False until a compile finishes in this tab; the first one may download packages for minutes.
+  compiledOnce: false,
 };
 
 const darkQuery = window.matchMedia('(prefers-color-scheme: dark)');
@@ -70,7 +73,10 @@ async function quit() {
   });
   if (!ok) return;
   try {
-    await app.workspace?.saveAll();
+    if (app.workspace && !(await app.workspace.saveAll())) {
+      toastError('Could not quit', { message: 'Some edits are not saved yet. Try again once they are.' });
+      return;
+    }
     await app.api.app.quit();
   } catch (e) {
     // A dropped connection here usually means the server already exited.
@@ -86,11 +92,38 @@ async function quit() {
     h('p', { class: 'muted' }, `Open ${APP_NAME} again to continue working.`)));
 }
 
-async function showDashboard() {
-  if (app.workspace) {
-    await app.workspace.dispose();
-    app.workspace = null;
+// Leaving a project needs its edits on disk. If a save fails the project stays open and the
+// user picks Retry or Discard; nothing is dropped silently.
+async function leaveWorkspace(retry) {
+  const ws = app.workspace;
+  if (!ws) return true;
+  if (await ws.dispose()) {
+    if (app.workspace === ws) app.workspace = null;
+    return true;
   }
+  const files = ws.dirtyPaths();
+  actionToast(`Could not save ${files.length === 1 ? files[0] : `${files.length} files`}. The project stays open so no edit is lost.`, [
+    { label: 'Retry', onSelect: retry },
+    {
+      label: 'Discard',
+      onSelect: async () => {
+        const ok = await confirmDialog({
+          title: 'Discard unsaved edits?',
+          message: `Unsaved edits to ${files.join(', ')} will be lost. This cannot be undone.`,
+          confirmText: 'Discard', danger: true,
+        });
+        if (!ok) return;
+        ws.discardUnsaved();
+        retry();
+      },
+    },
+  ]);
+  return false;
+}
+
+async function showDashboard() {
+  if (!(await leaveWorkspace(() => showDashboard()))) return;
+  if (app.unauthorized) return;
   document.title = APP_NAME;
   app.dashboard ||= new Dashboard({
     api: app.api,
@@ -107,7 +140,7 @@ async function showDashboard() {
 }
 
 async function openProject(id) {
-  if (app.workspace) await app.workspace.dispose();
+  if (!(await leaveWorkspace(() => openProject(id)))) return;
   const ws = new Workspace({
     api: app.api, app, projectId: id,
     prefs: { ...app.prefs, theme: applyTheme() },
@@ -135,20 +168,55 @@ function watchConnection() {
   });
 }
 
+function authScreen() {
+  return h('main', { class: 'quit-screen' },
+    h('h1', { class: 'brand' }, APP_NAME),
+    h('p', {}, `Open ${APP_NAME} from the app to continue.`),
+    h('p', { class: 'muted' }, 'This tab has no valid session. Starting the app opens a new tab that is signed in.'));
+}
+
+// The token stopped working (the app restarted or the session ended). Open buffers are kept on
+// screen when they hold unsaved edits, so their text can still be copied out.
+function onUnauthorized() {
+  if (app.unauthorized) return;
+  app.unauthorized = true;
+  forgetSession(sessionStorage);
+  document.title = APP_NAME;
+  document.querySelector('.connection-banner')?.remove();
+  if (app.workspace?.hasUnsaved()) {
+    const n = app.workspace.dirtyPaths().length;
+    document.body.append(h('div', { class: 'connection-banner', role: 'alert' },
+      `Session ended. Open ${APP_NAME} from the app to continue. ${n} file${n === 1 ? ' has' : 's have'} unsaved edits that stay in this tab: copy them before closing it.`));
+    return;
+  }
+  clear(app.root).append(authScreen());
+}
+
+async function createApi() {
+  const params = new URLSearchParams(location.search);
+  if (params.get('mock') === '1') {
+    const { createMockApi } = await import('./dev/mock-api.js');
+    // compileMs lets a UI test reproduce a slow first compile.
+    return createMockApi({ compileMs: Number(params.get('compileMs')) || undefined });
+  }
+  const token = await bootSession({ location, history, storage: sessionStorage, fetchImpl: (...a) => fetch(...a) });
+  if (!token) return null;
+  return createHttpApi({ getToken: () => token, onUnauthorized });
+}
+
 async function boot() {
   try {
-    // The startup URL carries the session token; the server has turned it into a cookie by now.
-    const url = new URL(location.href);
-    if (url.searchParams.has('t')) {
-      url.searchParams.delete('t');
-      history.replaceState(null, '', url.pathname + url.search + url.hash);
-    }
     app.api = await createApi();
+    if (!app.api) {
+      clear(app.root).append(authScreen());
+      return;
+    }
     if (app.api.kind === 'mock') window.__begbeg = app;
     const [prefs, info] = await Promise.all([
       app.api.app.getPrefs().catch(() => ({})),
       app.api.app.info().catch(() => null),
     ]);
+    if (app.unauthorized) return;
     app.prefs = { ...DEFAULT_PREFS, ...(prefs || {}), ...loadLocalPrefs() };
     app.info = info || app.info;
     app.platform = info?.os || (/mac/i.test(navigator.platform) ? 'darwin' : 'windows');
@@ -158,7 +226,14 @@ async function boot() {
     // Drops outside the file tree must not navigate the tab to the file.
     window.addEventListener('dragover', (e) => e.preventDefault());
     window.addEventListener('drop', (e) => e.preventDefault());
-    window.addEventListener('beforeunload', () => { app.workspace?.saveAll(); });
+    window.addEventListener('beforeunload', (e) => {
+      const ws = app.workspace;
+      if (!ws?.hasUnsaved()) return;
+      ws.flushForUnload();
+      // Small buffers usually make it out via keepalive, but only the prompt guarantees nothing is lost.
+      e.preventDefault();
+      e.returnValue = '';
+    });
     window.addEventListener('keydown', (e) => {
       if (app.workspace || e.defaultPrevented) return;
       const mod = app.platform === 'darwin' ? e.metaKey : e.ctrlKey;
