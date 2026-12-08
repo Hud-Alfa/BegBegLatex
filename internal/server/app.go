@@ -82,26 +82,35 @@ func (s *Server) quit(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-func (s *Server) addClient(delta int) {
+// addClient adjusts the SSE client count; an increment fails once maxSSEClients are open.
+func (s *Server) addClient(delta int) bool {
 	s.mu.Lock()
+	if delta > 0 && s.clients+delta > maxSSEClients {
+		s.mu.Unlock()
+		return false
+	}
 	s.clients += delta
 	n := s.clients
 	s.mu.Unlock()
 	if s.d.OnClients != nil {
 		s.d.OnClients(n)
 	}
+	return true
 }
 
 // events streams bus events as unnamed SSE messages, so EventSource.onmessage sees all of them.
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
+	if !s.addClient(1) {
+		writeErr(w, &apiError{http.StatusServiceUnavailable, "too_many_streams", "too many open event streams"})
+		return
+	}
+	defer s.addClient(-1)
 	rc := http.NewResponseController(w)
 	// The stream is long-lived; a server-wide write deadline must not cut it.
 	_ = rc.SetWriteDeadline(time.Time{})
 
 	ch := s.d.Bus.Subscribe()
 	defer s.d.Bus.Unsubscribe(ch)
-	s.addClient(1)
-	defer s.addClient(-1)
 	cid := s.connectClient(r.Header.Get("Last-Event-ID"))
 	defer s.disconnectClient(cid)
 
@@ -109,9 +118,9 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	// A named event: EventSource.onmessage does not see it, and its id comes back as
-	// Last-Event-ID on reconnect.
-	if _, err := fmt.Fprintf(w, "retry: 2000\nid: %s\nevent: hello\ndata: {\"clientId\":%q}\n\n", cid, cid); err != nil {
+	// A named event whose id a reconnecting client may send back as Last-Event-ID. The UI's
+	// fetch reader ignores event names, hence the type field.
+	if _, err := fmt.Fprintf(w, "retry: 2000\nid: %s\nevent: hello\ndata: {\"type\":\"hello\",\"clientId\":%q}\n\n", cid, cid); err != nil {
 		return
 	}
 	if rc.Flush() != nil {

@@ -2,6 +2,8 @@ package server
 
 import (
 	"math"
+
+	"github.com/begbeglatex/begbeglatex/internal/compile"
 	"net/http"
 	"os"
 	"strconv"
@@ -53,11 +55,36 @@ func (s *Server) pdf(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	h := w.Header()
-	// Our own build output; Chrome's PDF viewer refuses to render under a sandbox CSP.
-	h.Del("Content-Security-Policy")
+	// The UI renders the bytes with pdf.js; opened directly, the sandbox keeps any PDF
+	// script inert.
+	h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	h.Set("Content-Type", "application/pdf")
 	h.Set("X-BegBeg-Build", buildID)
 	http.ServeContent(w, r, "output.pdf", st.ModTime(), f)
+	return nil
+}
+
+// compileStatus lets a reconnecting UI catch up on compile events it missed.
+func (s *Server) compileStatus(w http.ResponseWriter, r *http.Request) error {
+	id, err := projectID(r)
+	if err != nil {
+		return err
+	}
+	if _, err := s.d.Projects.Get(id); err != nil {
+		return err
+	}
+	st := s.d.Scheduler.Status(id)
+	state := string(st.State)
+	if state == "" {
+		state = string(compile.StateIdle)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"state":      state,
+		"phase":      string(st.Phase),
+		"buildId":    st.BuildID,
+		"durationMs": st.DurationMs,
+		"counts":     st.Counts,
+	})
 	return nil
 }
 

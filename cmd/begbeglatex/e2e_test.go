@@ -40,9 +40,10 @@ import (
 const e2eToken = "e2e-token-0123456789abcdef0123456789abcdef"
 
 type e2e struct {
-	t    *testing.T
-	base string
-	app  *components
+	t     *testing.T
+	base  string
+	app   *components
+	token string // from the launch nonce handshake, as the UI gets it
 
 	mu     sync.Mutex
 	events []events.Event
@@ -110,6 +111,7 @@ func startE2E(t *testing.T, compileDelayMs, fullPassIdleMs int) *e2e {
 	})
 
 	e := &e2e{t: t, base: fmt.Sprintf("http://127.0.0.1:%d", port), app: app, notify: make(chan struct{}, 1)}
+	e.startSession(srv)
 	e.listen()
 	e.doJSON("PUT", "/api/prefs", map[string]any{"compileDelayMs": compileDelayMs, "fullPassIdleMs": fullPassIdleMs}, nil)
 
@@ -129,7 +131,9 @@ func (e *e2e) request(method, path string, body io.Reader) *http.Request {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	r.Header.Set(server.TokenHeader, e2eToken)
+	if e.token != "" {
+		r.Header.Set(server.TokenHeader, e.token)
+	}
 	return r
 }
 
@@ -159,6 +163,28 @@ func (e *e2e) doJSON(method, path string, in, out any) {
 			e.t.Fatalf("%s %s: %v in %s", method, path, err, b)
 		}
 	}
+}
+
+// startSession trades a launch nonce for the session token over HTTP, as the UI does, and
+// checks that the nonce works once and that cookies play no part.
+func (e *e2e) startSession(srv *server.Server) {
+	e.t.Helper()
+	nonce, err := srv.NewLaunchNonce()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if code, _, _ := e.do("GET", "/api/info", nil); code != http.StatusUnauthorized {
+		e.t.Fatalf("API without token: %d", code)
+	}
+	code, b, h := e.do("POST", "/api/session", []byte(`{"nonce":"`+nonce+`"}`))
+	var body struct{ Token string }
+	if code != http.StatusOK || json.Unmarshal(b, &body) != nil || body.Token != e2eToken || h.Get("Set-Cookie") != "" {
+		e.t.Fatalf("session: %d %s", code, b)
+	}
+	if code, _, _ := e.do("POST", "/api/session", []byte(`{"nonce":"`+nonce+`"}`)); code != http.StatusUnauthorized {
+		e.t.Fatalf("reused nonce: %d", code)
+	}
+	e.token = body.Token
 }
 
 // listen records every SSE event of the server.

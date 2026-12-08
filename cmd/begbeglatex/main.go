@@ -16,7 +16,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"syscall"
 	"time"
 
@@ -159,13 +158,13 @@ func run(args []string) error {
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- httpSrv.Serve(ln) }()
 
-	url := inst.url()
-	fmt.Println("BegBegLatex", version, "running at", url)
 	logger.Info("started", "version", version, "addr", ln.Addr().String(), "projects", projectsDir)
-	if !*noBrowser {
-		if err := openBrowser(url); err != nil {
-			logger.Warn("could not open the browser; open the URL printed above", "err", err)
-		}
+	nonce, err := srv.NewLaunchNonce()
+	if err != nil {
+		return err
+	}
+	if err := launch(server.LaunchURL(port, nonce), *noBrowser); err != nil {
+		logger.Warn("could not open the browser; open the URL printed above", "err", err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -187,13 +186,23 @@ func run(args []string) error {
 	return nil
 }
 
-func focusRunning(inst instance, noBrowser bool) error {
-	url := inst.url()
-	fmt.Println("BegBegLatex is already running:", url)
+// launch prints and opens a launch URL. The printed URL is only useful with -no-browser:
+// otherwise the browser has already spent its nonce.
+func launch(url string, noBrowser bool) error {
 	if noBrowser {
+		fmt.Println("BegBegLatex", version, "running; open within a minute:", url)
 		return nil
 	}
+	fmt.Println("BegBegLatex", version, "running")
 	return openBrowser(url)
+}
+
+func focusRunning(inst instance, noBrowser bool) error {
+	nonce, err := inst.launchNonce()
+	if err != nil {
+		return fmt.Errorf("running instance on port %d: %w", inst.Port, err)
+	}
+	return launch(server.LaunchURL(inst.Port, nonce), noBrowser)
 }
 
 func newToken() (string, error) {
@@ -202,8 +211,4 @@ func newToken() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
-}
-
-func (i instance) url() string {
-	return "http://127.0.0.1:" + strconv.Itoa(i.Port) + "/?t=" + i.Token
 }

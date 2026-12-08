@@ -2,7 +2,6 @@
 package server
 
 import (
-	"crypto/subtle"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -19,7 +18,7 @@ import (
 	"github.com/begbeglatex/begbeglatex/internal/project"
 )
 
-// TokenHeader carries the session token for clients that do not use the cookie.
+// TokenHeader carries the session token on every authenticated API request.
 const TokenHeader = "X-BegBeg-Token"
 
 // ClientHeader names the SSE client (the ID of its hello event) a watch belongs to.
@@ -33,7 +32,10 @@ const (
 	maxUpload   = 2 << 30
 )
 
-const heartbeatEvery = 15 * time.Second
+const (
+	heartbeatEvery = 15 * time.Second
+	maxSSEClients  = 32
+)
 
 // Deps are the collaborators of the server. Every field except OnQuit and OnClients is required.
 type Deps struct {
@@ -60,12 +62,13 @@ type Deps struct {
 
 // Server serves the API and the UI. Create it with New.
 type Server struct {
-	d          Deps
-	hosts      map[string]bool
-	origins    map[string]bool
-	cookieName string
-	mux        *http.ServeMux
-	static     http.Handler
+	d       Deps
+	hosts   map[string]bool
+	origins map[string]bool
+	mux     *http.ServeMux
+	static  http.Handler
+	now     func() time.Time
+	nonces  nonces
 
 	done     chan struct{}
 	doneOnce sync.Once
@@ -93,8 +96,8 @@ func New(d Deps) *Server {
 			"http://127.0.0.1:" + port: true,
 			"http://localhost:" + port: true,
 		},
-		// Cookies are not isolated by port, so a fixed name would let two instances clobber each other.
-		cookieName: "begbeg_t_" + port,
+		now:        time.Now,
+		nonces:     nonces{pending: map[string]time.Time{}},
 		done:       make(chan struct{}),
 		watched:    map[string]map[string]int{},
 		streams:    map[string]int{},
@@ -146,7 +149,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	if !s.authorized(r) {
+	if !(r.Method == http.MethodPost && r.URL.Path == sessionPath) && !s.authorized(r) {
 		writeErr(w, &apiError{http.StatusUnauthorized, "unauthorized", "missing or invalid session token"})
 		return
 	}
@@ -171,24 +174,12 @@ func (s *Server) checkOrigin(r *http.Request) error {
 	return nil
 }
 
-func (s *Server) authorized(r *http.Request) bool {
-	tok := r.Header.Get(TokenHeader)
-	if tok == "" {
-		if c, err := r.Cookie(s.cookieName); err == nil {
-			tok = c.Value
-		}
-	}
-	return tok != "" && s.tokenOK(tok)
-}
-
-func (s *Server) tokenOK(tok string) bool {
-	return subtle.ConstantTimeCompare([]byte(tok), []byte(s.d.Token)) == 1
-}
-
 func (s *Server) routes() *http.ServeMux {
 	m := http.NewServeMux()
 	handle := func(pattern string, fn handlerFunc) { m.Handle(pattern, s.wrap(fn)) }
 
+	handle("POST "+sessionPath, s.session)
+	handle("POST /api/launch-nonce", s.launchNonce)
 	handle("GET /api/info", s.info)
 	handle("GET /api/prefs", s.getPrefs)
 	handle("PUT /api/prefs", s.putPrefs)
@@ -218,6 +209,7 @@ func (s *Server) routes() *http.ServeMux {
 
 	handle("POST /api/projects/{id}/compile", s.compile)
 	handle("POST /api/projects/{id}/compile/stop", s.stopCompile)
+	handle("GET /api/projects/{id}/status", s.compileStatus)
 	handle("GET /api/projects/{id}/pdf", s.pdf)
 	handle("GET /api/projects/{id}/log", s.log)
 	handle("GET /api/projects/{id}/synctex/forward", s.synctexForward)

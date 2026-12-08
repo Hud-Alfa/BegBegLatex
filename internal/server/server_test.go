@@ -102,7 +102,10 @@ type fakeScheduler struct {
 	notified int
 	full     []bool
 	pdf      string
+	status   compile.Status
 }
+
+func (f *fakeScheduler) Status(string) compile.Status { return f.status }
 
 func (f *fakeScheduler) Notify(string) {
 	f.mu.Lock()
@@ -219,30 +222,114 @@ func TestAuth(t *testing.T) {
 	}
 }
 
-func TestTokenURLSetsCookie(t *testing.T) {
+// sessionReq is POST /api/session as the UI sends it: no token header.
+func sessionReq(nonce string) *http.Request {
+	r := apiReq("POST", "/api/session", strings.NewReader(`{"nonce":"`+nonce+`"}`))
+	r.Header.Del(TokenHeader)
+	return r
+}
+
+func (e *env) fakeClock() *time.Time {
+	now := time.Unix(1_800_000_000, 0)
+	e.srv.now = func() time.Time { return now }
+	return &now
+}
+
+func TestSessionNonceIsSingleUse(t *testing.T) {
 	e := newEnv(t, nil)
+	n, err := e.srv.NewLaunchNonce()
+	if err != nil || len(n) != 32 {
+		t.Fatalf("nonce %q, %v", n, err)
+	}
+	w := e.do(sessionReq(n))
+	var body struct{ Token string }
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &body) != nil || body.Token != testToken {
+		t.Fatalf("session: %d %s", w.Code, w.Body)
+	}
+	if w := e.do(sessionReq(n)); w.Code != http.StatusUnauthorized || errCode(t, w) != "unauthorized" {
+		t.Fatalf("reused nonce: %d", w.Code)
+	}
+	for _, bad := range []string{"", "0123456789abcdef0123456789abcdef"} {
+		if w := e.do(sessionReq(bad)); w.Code != http.StatusUnauthorized {
+			t.Errorf("nonce %q: %d", bad, w.Code)
+		}
+	}
+}
+
+func TestSessionNonceExpires(t *testing.T) {
+	e := newEnv(t, nil)
+	now := e.fakeClock()
+	fresh, _ := e.srv.NewLaunchNonce()
+	stale, _ := e.srv.NewLaunchNonce()
+	*now = now.Add(nonceTTL - time.Second)
+	if w := e.do(sessionReq(fresh)); w.Code != http.StatusOK {
+		t.Fatalf("nonce within TTL: %d", w.Code)
+	}
+	*now = now.Add(2 * time.Second)
+	if w := e.do(sessionReq(stale)); w.Code != http.StatusUnauthorized {
+		t.Fatalf("expired nonce: %d", w.Code)
+	}
+}
+
+func TestSessionRateLimited(t *testing.T) {
+	e := newEnv(t, nil)
+	now := e.fakeClock()
+	for i := range sessionPerMin {
+		if w := e.do(sessionReq("guess")); w.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: %d", i, w.Code)
+		}
+	}
+	// A valid nonce does not get through the limit either.
+	n, _ := e.srv.NewLaunchNonce()
+	w := e.do(sessionReq(n))
+	if w.Code != http.StatusTooManyRequests || errCode(t, w) != "rate_limited" || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("over the limit: %d %q", w.Code, w.Header())
+	}
+	// The refused attempt never read the nonce, so it still works once the bucket refills.
+	*now = now.Add(time.Minute / sessionPerMin)
+	if w := e.do(sessionReq(n)); w.Code != http.StatusOK {
+		t.Fatalf("after refill: %d", w.Code)
+	}
+}
+
+func TestHeaderOnlyAuth(t *testing.T) {
+	e := newEnv(t, nil)
+	for _, name := range []string{"t", "begbeg_t_8090"} {
+		r := apiReq("GET", "/api/info", nil)
+		r.Header.Del(TokenHeader)
+		r.AddCookie(&http.Cookie{Name: name, Value: testToken})
+		if w := e.do(r); w.Code != http.StatusUnauthorized {
+			t.Errorf("cookie %s: status %d", name, w.Code)
+		}
+	}
+	// The old token URL is just the UI now: no cookie, no redirect.
 	r := httptest.NewRequest("GET", "/?t="+testToken, nil)
 	r.Host = testHost
-	w := e.do(r)
-	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/" {
-		t.Fatalf("status %d location %q", w.Code, w.Header().Get("Location"))
+	if w := e.do(r); w.Code != http.StatusOK || len(w.Result().Cookies()) != 0 {
+		t.Fatalf("token URL: %d cookies %v", w.Code, w.Result().Cookies())
 	}
-	cookies := w.Result().Cookies()
-	if len(cookies) != 1 || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode {
-		t.Fatalf("cookie = %+v", cookies)
-	}
+}
 
-	api := httptest.NewRequest("GET", "/api/prefs", nil)
-	api.Host = testHost
-	api.AddCookie(cookies[0])
-	if w := e.do(api); w.Code != http.StatusOK {
-		t.Fatalf("cookie auth: status %d", w.Code)
+func TestLaunchNonceRequiresToken(t *testing.T) {
+	e := newEnv(t, nil)
+	r := apiReq("POST", "/api/launch-nonce", nil)
+	r.Header.Del(TokenHeader)
+	if w := e.do(r); w.Code != http.StatusUnauthorized {
+		t.Fatalf("without token: %d", w.Code)
 	}
+	w := e.do(apiReq("POST", "/api/launch-nonce", nil))
+	var body struct{ Nonce string }
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &body) != nil || body.Nonce == "" {
+		t.Fatalf("launch-nonce: %d %s", w.Code, w.Body)
+	}
+	if w := e.do(sessionReq(body.Nonce)); w.Code != http.StatusOK {
+		t.Fatalf("minted nonce refused: %d", w.Code)
+	}
+}
 
-	bad := httptest.NewRequest("GET", "/?t=nope", nil)
-	bad.Host = testHost
-	if w := e.do(bad); w.Code != http.StatusUnauthorized || len(w.Result().Cookies()) != 0 {
-		t.Fatalf("bad token URL: status %d", w.Code)
+func TestLaunchURLCarriesOnlyNonce(t *testing.T) {
+	if got := LaunchURL(5000, "abc"); got != "http://127.0.0.1:5000/#n=abc" {
+		t.Fatalf("LaunchURL = %q", got)
 	}
 }
 
@@ -410,8 +497,8 @@ func TestSSEDeliversEvents(t *testing.T) {
 			if err := json.Unmarshal([]byte(data), &got); err != nil {
 				t.Fatal(err)
 			}
-			if got.Type == "" {
-				continue // the hello event
+			if got.Type == "hello" {
+				continue
 			}
 			break
 		}
@@ -617,6 +704,9 @@ func TestPDF(t *testing.T) {
 	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "application/pdf" || w.Body.String() != "%PDF-1.7" {
 		t.Fatalf("pdf: %d %q", w.Code, w.Header())
 	}
+	if csp := w.Header().Get("Content-Security-Policy"); csp != "default-src 'none'; sandbox" {
+		t.Errorf("pdf CSP = %q", csp)
+	}
 }
 
 func TestGitRemoteRejectsOptionsAndExt(t *testing.T) {
@@ -718,6 +808,7 @@ func TestErrorMapping(t *testing.T) {
 	}{
 		{git.ErrUnavailable, http.StatusServiceUnavailable, "git_unavailable"},
 		{fmt.Errorf("%w: %w", project.ErrInvalid, git.ErrNotRepo), http.StatusConflict, "not_a_repo"},
+		{fmt.Errorf("%w: filter.x.clean", git.ErrUnsafeConfig), http.StatusConflict, "unsafe_repo_config"},
 		{&git.Error{Args: []string{"push"}, Output: "fatal: could not read from https://***@host/r.git", Err: errors.New("exit status 128")}, http.StatusBadGateway, "git_failed"},
 		{&git.Error{Args: []string{"commit", "-m", "x"}, Output: "nothing to commit", Err: errors.New("exit status 1")}, http.StatusBadRequest, "git_failed"},
 		{compile.ErrNoSyncTeX, http.StatusNotFound, "no_synctex"},
@@ -731,5 +822,49 @@ func TestErrorMapping(t *testing.T) {
 	}
 	if got := classify(&git.Error{Args: []string{"push"}, Output: "remote said no"}); !strings.Contains(got.message, "remote said no") {
 		t.Errorf("git output not passed on: %q", got.message)
+	}
+}
+
+func TestCompileStatus(t *testing.T) {
+	e := newEnv(t, nil)
+	get := func() map[string]any {
+		t.Helper()
+		w := e.do(apiReq("GET", "/api/projects/p1/status", nil))
+		var m map[string]any
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &m) != nil {
+			t.Fatalf("status: %d %s", w.Code, w.Body)
+		}
+		for _, k := range []string{"state", "phase", "buildId", "durationMs", "counts"} {
+			if _, ok := m[k]; !ok {
+				t.Fatalf("status lacks %q: %v", k, m)
+			}
+		}
+		return m
+	}
+	if m := get(); m["state"] != "idle" {
+		t.Errorf("before first build: %v", m)
+	}
+	e.sched.status = compile.Status{State: compile.StateDone, Phase: compile.PhaseFull, BuildID: "b9", DurationMs: 310, Counts: events.Counts{Errors: 2}}
+	m := get()
+	counts, _ := m["counts"].(map[string]any)
+	if m["state"] != "done" || m["phase"] != "full" || m["buildId"] != "b9" || m["durationMs"] != 310.0 || counts["errors"] != 2.0 {
+		t.Errorf("after build: %v", m)
+	}
+	if w := e.do(apiReq("GET", "/api/projects/nope/status", nil)); w.Code != http.StatusNotFound {
+		t.Errorf("unknown project: %d", w.Code)
+	}
+}
+
+func TestSSEClientCap(t *testing.T) {
+	e := newEnv(t, nil)
+	e.srv.mu.Lock()
+	e.srv.clients = maxSSEClients
+	e.srv.mu.Unlock()
+	w := e.do(apiReq("GET", "/api/events", nil))
+	if w.Code != http.StatusServiceUnavailable || errCode(t, w) != "too_many_streams" {
+		t.Fatalf("stream over the cap: %d", w.Code)
+	}
+	if e.srv.Clients() != maxSSEClients {
+		t.Fatalf("refused stream changed the count to %d", e.srv.Clients())
 	}
 }

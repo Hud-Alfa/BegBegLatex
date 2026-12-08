@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -24,7 +25,7 @@ func newRepoClient(t *testing.T) (*client, string) {
 	} {
 		t.Setenv(k, v)
 	}
-	return NewClient(nil).(*client), t.TempDir()
+	return NewClient(filepath.Join(t.TempDir(), "hooks")).(*client), t.TempDir()
 }
 
 func TestInitCommitLogStatus(t *testing.T) {
@@ -151,5 +152,79 @@ func TestRedact(t *testing.T) {
 	got := Redact("fatal: unable to access 'https://me:ghp_secret@github.com/a/b.git/'")
 	if strings.Contains(got, "ghp_secret") || !strings.Contains(got, "https://***@github.com") {
 		t.Errorf("redact = %q", got)
+	}
+}
+
+func gitIn(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %s", args, out)
+	}
+}
+
+func TestUnsafeRepoConfigRefused(t *testing.T) {
+	cases := [][2]string{
+		{"filter.lfs.clean", "touch pwned"},
+		{"core.sshCommand", "touch pwned"},
+		{"credential.helper", "!touch pwned"},
+		{"credential.https://example.com.helper", "!touch pwned"},
+		{"credential.helper", "store --file=/tmp/stolen"},
+		{"core.hooksPath", "hooks"},
+		{"include.path", "../evil.cfg"},
+		{"includeIf.gitdir:/.path", "../evil.cfg"},
+		{"remote.origin.uploadpack", "touch pwned"},
+		{"gpg.program", "touch pwned"},
+	}
+	for _, kv := range cases {
+		t.Run(kv[0], func(t *testing.T) {
+			c, dir := newRepoClient(t)
+			ctx := context.Background()
+			gitIn(t, dir, "init")
+			gitIn(t, dir, "config", kv[0], kv[1])
+			_, err := c.Status(ctx, dir)
+			if !errors.Is(err, ErrUnsafeConfig) || !strings.Contains(err.Error(), strings.ToLower(kv[0][:strings.Index(kv[0], ".")])) {
+				t.Fatalf("status: %v", err)
+			}
+			if _, err := c.Commit(ctx, dir, "x"); !errors.Is(err, ErrUnsafeConfig) {
+				t.Errorf("commit: %v", err)
+			}
+			if _, err := c.Init(ctx, dir); !errors.Is(err, ErrUnsafeConfig) {
+				t.Errorf("init: %v", err)
+			}
+		})
+	}
+}
+
+func TestHarmlessRepoConfigAccepted(t *testing.T) {
+	c, dir := newRepoClient(t)
+	gitIn(t, dir, "init")
+	gitIn(t, dir, "config", "core.autocrlf", "false")
+	gitIn(t, dir, "config", "user.name", "Ada")
+	if st, err := c.Status(context.Background(), dir); err != nil || !st.IsRepo {
+		t.Fatalf("status: %+v %v", st, err)
+	}
+}
+
+func TestRepoHooksDoNotRun(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("hook scripts need a POSIX shell")
+	}
+	c, dir := newRepoClient(t)
+	ctx := context.Background()
+	if _, err := c.Init(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "ran")
+	hook := filepath.Join(dir, ".git", "hooks", "pre-commit")
+	os.MkdirAll(filepath.Dir(hook), 0o755)
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\ntouch '"+marker+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, "main.tex"), []byte("x"), 0o644)
+	if _, err := c.Commit(ctx, dir, "one"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("repository pre-commit hook ran")
 	}
 }

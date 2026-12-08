@@ -2,6 +2,7 @@ package main
 
 import (
 	"log/slog"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 
@@ -46,7 +47,7 @@ func wire(projectsDir, appData string, bus *events.Bus, prefsFn func() prefs.Pre
 		Engine:    eng,
 		History:   hist,
 		Comments:  comments.NewStore(store),
-		Git:       git.NewClient(store),
+		Git:       git.NewClient(filepath.Join(appData, "git-hooks")),
 	}
 	c.stopAuto = autoSnapshots(bus, store, hist, log)
 	return c, nil

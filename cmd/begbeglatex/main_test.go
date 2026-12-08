@@ -19,7 +19,7 @@ import (
 )
 
 func TestBrowserCommand(t *testing.T) {
-	const url = "http://127.0.0.1:5000/?t=abc"
+	const url = "http://127.0.0.1:5000/#n=abc"
 	yes := func(string) bool { return true }
 	no := func(string) bool { return false }
 	cases := []struct {
@@ -101,11 +101,18 @@ func TestRotatingLog(t *testing.T) {
 func TestLiveInstance(t *testing.T) {
 	const token = "tok"
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/info" || r.Header.Get(server.TokenHeader) != token {
+		if r.Header.Get(server.TokenHeader) != token {
 			http.Error(w, `{"code":"unauthorized"}`, http.StatusUnauthorized)
 			return
 		}
-		w.Write([]byte(`{"version":"dev"}`))
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/info":
+			w.Write([]byte(`{"version":"dev"}`))
+		case "POST /api/launch-nonce":
+			w.Write([]byte(`{"nonce":"n1"}`))
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	defer ts.Close()
 	port := ts.Listener.Addr().(*net.TCPAddr).Port
@@ -121,8 +128,14 @@ func TestLiveInstance(t *testing.T) {
 	inst := instance{Port: port, Token: token}
 	writeLock(t, lock, inst)
 	got, ok := liveInstance(lock)
-	if !ok || got.Token != token || !strings.HasSuffix(got.url(), "/?t="+token) {
+	if !ok || got.Token != token {
 		t.Fatalf("live instance = %+v, %v", got, ok)
+	}
+	if n, err := got.launchNonce(); err != nil || n != "n1" {
+		t.Fatalf("launch nonce = %q, %v", n, err)
+	}
+	if _, err := (instance{Port: port, Token: "stale"}).launchNonce(); err == nil {
+		t.Fatal("launch nonce with a wrong token succeeded")
 	}
 
 	writeLock(t, lock, instance{Port: port, Token: "newer"})

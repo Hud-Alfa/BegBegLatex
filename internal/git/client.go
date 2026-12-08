@@ -33,15 +33,27 @@ var ErrNotRepo = errors.New("not a git repository")
 // ErrUnavailable is returned when no git binary is installed.
 var ErrUnavailable = errors.New("git is not installed")
 
+// ErrUnsafeConfig is wrapped when a repository's own config can make git run programs. Such
+// a config usually comes with a folder the user merely opened, so git is not run there at all.
+var ErrUnsafeConfig = errors.New("repository config is not allowed")
+
 type client struct {
-	bin string
+	bin      string
+	hooksDir string
 }
 
-// NewClient looks git up in PATH once. The project store is not needed today: every method
-// takes the project root, which the server resolves.
-func NewClient(_ project.Store) Client {
+// NewClient looks git up in PATH once. hooksDir is an empty directory owned by the app; git
+// runs with it as core.hooksPath so no repository hook ever executes.
+func NewClient(hooksDir string) Client {
 	bin, _ := exec.LookPath("git")
-	return &client{bin: bin}
+	if hooksDir == "" {
+		// An empty core.hooksPath would be relative to the work tree, i.e. the project itself.
+		hooksDir = os.DevNull
+	} else {
+		// A missing directory disables hooks just as well, so the error is not fatal.
+		_ = os.MkdirAll(hooksDir, 0o700)
+	}
+	return &client{bin: bin, hooksDir: hooksDir}
 }
 
 func (c *client) Available() bool { return c.bin != "" }
@@ -74,9 +86,15 @@ func (c *client) run(ctx context.Context, dir string, timeout time.Duration, arg
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	// fsmonitor and protocol settings come from the repo's own config otherwise; both can run
-	// arbitrary programs in a folder the user merely opened.
-	full := append([]string{"-c", "core.fsmonitor=false", "-c", "core.quotepath=off", "-c", "protocol.ext.allow=never"}, args...)
+	// Command-line config wins over the repository's own, which can otherwise run arbitrary
+	// programs in a folder the user merely opened. The user's own system/global credential
+	// helpers (osxkeychain, GCM) stay on so push works; a repo-local helper is refused upstream.
+	full := append([]string{
+		"-c", "core.hooksPath=" + c.hooksDir,
+		"-c", "core.fsmonitor=false",
+		"-c", "core.quotepath=off",
+		"-c", "protocol.ext.allow=never",
+	}, args...)
 	cmd := exec.CommandContext(ctx, c.bin, full...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(),
@@ -121,16 +139,71 @@ func samePath(a, b string) bool {
 	return strings.EqualFold(a, b)
 }
 
-// isRepo reports whether dir itself is the top level of a work tree.
+// isRepo reports whether dir itself is the top level of a work tree. A repository whose
+// config is unsafe is reported as an error, which stops every operation on it.
 func (c *client) isRepo(ctx context.Context, dir string) (bool, error) {
 	if c.bin == "" {
 		return false, ErrUnavailable
 	}
 	out, err := c.run(ctx, dir, localTimeout, "rev-parse", "--show-toplevel")
-	if err != nil {
+	if err != nil || !samePath(strings.TrimSpace(out), dir) {
 		return false, nil
 	}
-	return samePath(strings.TrimSpace(out), dir), nil
+	return true, c.checkConfig(ctx, dir)
+}
+
+// checkConfig refuses repositories whose local config names a program for git to run, or
+// pulls in other config files that could. Reading config runs nothing.
+func (c *client) checkConfig(ctx context.Context, dir string) error {
+	out, err := c.run(ctx, dir, localTimeout, "config", "--local", "--no-includes", "--null", "--list")
+	if err != nil {
+		var ge *Error
+		// Exit status 1 with no output: the config file is empty or missing.
+		if errors.As(err, &ge) && strings.TrimSpace(ge.Output) == "" {
+			return nil
+		}
+		return err
+	}
+	for _, rec := range strings.Split(out, "\x00") {
+		key, val, _ := strings.Cut(rec, "\n")
+		if key == "" {
+			continue
+		}
+		if reason := unsafeKey(key, val); reason != "" {
+			return fmt.Errorf("%w: %s %s; remove it with `git config --unset %s` to use git here",
+				ErrUnsafeConfig, key, reason, key)
+		}
+	}
+	return nil
+}
+
+// unsafeKey returns why a local config entry is refused, or "". Section and variable names
+// arrive lower-cased from git; subsections keep their case.
+func unsafeKey(key, val string) string {
+	section, rest, _ := strings.Cut(key, ".")
+	sub, name := "", rest
+	if i := strings.LastIndex(rest, "."); i >= 0 {
+		sub, name = rest[:i], rest[i+1:]
+	}
+	switch {
+	case section == "filter":
+		return "runs a filter program on checkout and add"
+	case key == "core.sshcommand", key == "core.gitproxy", key == "core.askpass":
+		return "runs a program"
+	case key == "core.hookspath":
+		return "points git at repository hooks"
+	case section == "include", section == "includeif":
+		return "includes another config file"
+	case section == "credential" && name == "helper":
+		// Any repo-local helper is refused: "!cmd" runs a shell and "store --file=..." writes
+		// the user's credentials wherever the repo says. The user's global helper still applies.
+		return "sets a repository-local credential helper"
+	case section == "remote" && sub != "" && (name == "uploadpack" || name == "receivepack"):
+		return "runs a program for local remotes"
+	case section == "gpg" && name == "program":
+		return "runs a program when signing commits"
+	}
+	return ""
 }
 
 func (c *client) requireRepo(ctx context.Context, dir string) error {

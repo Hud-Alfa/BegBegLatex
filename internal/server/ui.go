@@ -14,30 +14,13 @@ const notBuiltPage = `<!doctype html><meta charset="utf-8"><title>BegBegLatex</t
 <p>UI not built — run <code>npm run build</code> and rebuild the binary.</p>
 `
 
-// serveUI serves the embedded UI. A request carrying ?t=<token> trades the token for the
-// session cookie and redirects, so the token does not stay in the address bar or history.
+// serveUI serves the embedded UI without authentication; the UI itself holds no secrets.
 func (s *Server) serveUI(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	h.Set("Content-Security-Policy", uiCSP)
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		h.Set("Allow", "GET, HEAD")
 		writeErr(w, &apiError{http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed"})
-		return
-	}
-	if q := r.URL.Query(); q.Has("t") {
-		if !s.tokenOK(q.Get("t")) {
-			writeErr(w, &apiError{http.StatusUnauthorized, "unauthorized", "invalid session token"})
-			return
-		}
-		http.SetCookie(w, &http.Cookie{
-			Name:     s.cookieName,
-			Value:    s.d.Token,
-			Path:     "/",
-			HttpOnly: true,
-			SameSite: http.SameSiteStrictMode,
-		})
-		h.Set("Cache-Control", "no-store")
-		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
 	if r.URL.Path == "/" || r.URL.Path == "/index.html" {

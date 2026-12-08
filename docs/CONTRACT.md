@@ -40,8 +40,11 @@ test fixtures next to packages (Go tests); web tests with vitest
 - Options: draft images (`\PassOptionsToPackage{draft}{graphicx}` via a generated wrapper main file), focus mode (`\includeonly{<current file>}` via wrapper), stop-on-first-error.
 - Every compile records duration; status event includes it.
 
-## HTTP API (JSON unless noted; all require header `X-BegBeg-Token` or `t` cookie set from the startup URL; Origin/Host checked against 127.0.0.1:<port>)
+## HTTP API (JSON unless noted; all require header `X-BegBeg-Token` except `/api/session`; no cookies; Host/Origin/Sec-Fetch-Site checked against 127.0.0.1:<port>)
 ```
+POST /api/session {nonce}              -> {token}; unauthenticated; 401 spent/expired/unknown nonce, 429 over 10/min
+POST /api/launch-nonce                 -> {nonce}   # single use, 60 s; used by a second launch of the app
+POST /api/quit                         -> 204, then the server shuts down
 GET  /api/info                         -> {version, os, arch, engines:{tectonic:{installed,version}, latexmk:{found,path}}, git:bool}
 GET/PUT /api/prefs                     # {theme,fontSize,keymap,wrap,autoCompile,compileDelayMs,fullPassIdleMs,compileTimeoutSec,spellcheck,pdfDarkMode}
 GET  /api/projects                     -> [{id,name,path,updatedAt,mainFile}]
@@ -51,13 +54,16 @@ POST /api/projects/open-folder {path}  # register an existing folder (UI asks fo
 POST /api/projects/import (multipart zip, zip-slip safe) | GET /api/projects/{id}/export (zip, excludes .begbeg)
 GET/PUT /api/projects/{id}/settings    # {mainFile, engine, compiler, stopOnFirstError, shellEscape, draft, focusMode, focusFile, bibcmd}
 POST /api/projects/{id}/watch | /unwatch  # UI calls on open/close; enables the polling watcher
+     # optional X-BegBeg-Client: <hello clientId> ties the watch to that SSE stream (released 10 s after it
+     # closes); without it, watches are released 10 s after the last SSE stream closes
 GET  /api/projects/{id}/tree           -> [{path,type,size,mtime}]
 GET  /api/projects/{id}/file?path=     # raw bytes with content-type; text files utf-8
 PUT  /api/projects/{id}/file?path=     # body = content (text or binary); triggers scheduler
 POST /api/projects/{id}/file/mkdir|rename|delete {path,to?}
 POST /api/projects/{id}/upload?dir=    # multipart, multiple files
 POST /api/projects/{id}/compile {full?:bool} | POST /api/projects/{id}/compile/stop
-GET  /api/projects/{id}/pdf            # last good PDF (cache-busted by ?v=buildId)
+GET  /api/projects/{id}/status         -> {state:'idle'|'queued'|'running'|'done'|'error', phase, buildId, durationMs, counts}
+GET  /api/projects/{id}/pdf            # last good PDF (cache-busted by ?v=buildId); CSP "default-src 'none'; sandbox"
 GET  /api/projects/{id}/log            -> {raw, entries:[{level,file,line,message}]}
 GET  /api/projects/{id}/synctex/forward?file=&line=&col= -> {page,x,y,w,h}
 GET  /api/projects/{id}/synctex/inverse?page=&x=&y=      -> {file,line}
@@ -65,7 +71,13 @@ GET  /api/projects/{id}/synctex/inverse?page=&x=&y=      -> {file,line}
 GET  /api/projects/{id}/history | POST .../history {label} | GET .../history/{snap} | POST .../history/{snap}/restore
 GET/PUT /api/projects/{id}/comments    # [{id,type:'comment'|'change',file,from,to,quote,text,author,createdAt,resolved,replies[],change?}]
 GET  /api/projects/{id}/git/status|log ; POST .../git/init|commit {message}|remote {url}|push|pull   # system git, GIT_TERMINAL_PROMPT=0
-GET  /api/events                        # SSE: {type:'compile', projectId, state:'queued'|'running'|'done'|'error', phase, buildId, durationMs, counts} | {type:'fs', projectId, paths} | {type:'engine', state, progress}
+     # git runs with an empty app-owned core.hooksPath, core.fsmonitor=false, credential.helper= and
+     # GIT_CONFIG_NOSYSTEM=1; a repo whose local config sets filter.*, include.path, includeIf.*,
+     # core.hooksPath, core.sshCommand, core.gitProxy, core.askpass, credential.helper=!..., remote.*.uploadpack
+     # or receivepack, or gpg.program is refused with 409 {code:'unsafe_repo_config', message:<key and reason>}
+GET  /api/events                        # SSE (max 32 streams, then 503); first event `event: hello`, `id: <clientId>`,
+     # data {type:'hello', clientId}; Last-Event-ID: <clientId> on reconnect keeps the ID; ": ping" every 15 s
+     # then: {type:'compile', projectId, state:'queued'|'running'|'done'|'error', phase, buildId, durationMs, counts} | {type:'fs', projectId, paths} | {type:'engine', state, progress}
 ```
 
 ## Response shapes the UI relies on

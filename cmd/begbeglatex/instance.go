@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -64,6 +65,29 @@ func (i instance) answers(timeout time.Duration) bool {
 	defer resp.Body.Close()
 	var info struct{ Version string }
 	return resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&info) == nil
+}
+
+// launchNonce asks the running instance for a launch nonce, authenticated with the token
+// from the lock file.
+func (i instance) launchNonce() (string, error) {
+	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+strconv.Itoa(i.Port)+"/api/launch-nonce", nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set(server.TokenHeader, i.Token)
+	resp, err := (&http.Client{Timeout: lockProbeTimeout}).Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var body struct{ Nonce string }
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("launch nonce: HTTP %d", resp.StatusCode)
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&body); err != nil || body.Nonce == "" {
+		return "", errors.New("launch nonce: unreadable response")
+	}
+	return body.Nonce, nil
 }
 
 // acquire takes the lock at path for i. If another instance holds it and answers, acquire
