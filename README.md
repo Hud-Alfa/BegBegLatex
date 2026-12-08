@@ -46,7 +46,7 @@ CGO_ENABLED=1 bash scripts/go-docker.sh go test -race ./internal/compile/...
 PORTS="-p 127.0.0.1:8090:8090" bash scripts/go-docker.sh go run ./cmd/begbeglatex --listen 0.0.0.0:8090 --no-browser
 ```
 
-The last command prints a URL with a token. Open it in your browser.
+The last command prints a one-time URL (`http://127.0.0.1:8090/#n=...`). Open it within 60 seconds; the code in it works once and is then exchanged for a session token kept only in that browser tab.
 
 On macOS or Linux, plain `go test ./...` and `go run ./cmd/begbeglatex` work directly.
 
@@ -72,6 +72,13 @@ docs/                architecture contract, palette, install notes
 ```
 
 Architecture and API: [docs/CONTRACT.md](docs/CONTRACT.md).
+
+## Known limitations
+
+- **First compile is slow.** Tectonic downloads the LaTeX packages a document needs the first time it sees them: about 100 s for the bundled templates on a fresh install (measured in a Linux container on an i5-12500H). After that, a fast pass takes about 0.45 s and a full pass about 0.6 s for the same templates.
+- **Tectonic can read files outside the project.** Even in its untrusted mode, Tectonic 0.17 reads absolute paths such as `\input{/etc/hostname}`. A `.tex` file from someone else could copy one of your files into the PDF; it only leaks if you send that PDF back. For projects you don't trust, install MacTeX or BasicTeX and set the project's engine to `latexmk`, which runs with `openin_any=p` and refuses such paths.
+- **Wrapper file names.** In draft mode, focus mode, and fast passes that reuse a previous `.aux`, Tectonic compiles through a hidden wrapper. `\jobname` stays `main`, but the log, PDF and SyncTeX files in `.begbeg/build` are named `.~begbeg-main.*`.
+- **Not tested on a real Mac.** The Mac build is cross-compiled and checked structurally (universal binary, bundle, zip modes). Gatekeeper prompts, the Chrome app window and the idle auto-exit have not been tried on macOS.
 
 ## Not included
 
@@ -125,7 +132,7 @@ CGO_ENABLED=1 bash scripts/go-docker.sh go test -race ./internal/compile/...
 PORTS="-p 127.0.0.1:8090:8090" bash scripts/go-docker.sh go run ./cmd/begbeglatex --listen 0.0.0.0:8090 --no-browser
 ```
 
-Son komut token içeren bir adres yazdırır. O adresi tarayıcıda aç.
+Son komut tek kullanımlık bir adres yazdırır (`http://127.0.0.1:8090/#n=...`). Adresi 60 saniye içinde tarayıcıda aç. İçindeki kod yalnızca bir kez çalışır ve yalnızca o sekmede tutulan bir oturum anahtarıyla değiştirilir.
 
 macOS veya Linux'ta doğrudan `go test ./...` ve `go run ./cmd/begbeglatex` çalışır.
 
@@ -137,6 +144,13 @@ npm run package:win           # release/BegBegLatex-windows.zip
 ```
 
 Mac paketi herhangi bir işletim sisteminde üretilebilir, Mac gerekmez. İki mimari `scripts/mkfat.mjs` ile tek bir universal programda birleştirilir.
+
+## Bilinen sınırlar
+
+- **İlk derleme yavaştır.** Tectonic, bir belgenin ihtiyaç duyduğu LaTeX paketlerini ilk gördüğünde indirir. Hazır şablonlar için temiz kurulumda bu yaklaşık 100 sn sürer (i5-12500H üzerinde Linux container'ında ölçüldü). Sonrasında aynı şablonlar için hızlı geçiş yaklaşık 0,45 sn, tam derleme yaklaşık 0,6 sn sürer.
+- **Tectonic proje dışındaki dosyaları okuyabilir.** Tectonic 0.17 güvenilmeyen modda bile `\input{/etc/hostname}` gibi mutlak yolları okuyor. Başkasından gelen bir `.tex` dosyası senin bir dosyanı PDF'in içine kopyalayabilir. Bu ancak o PDF'i geri gönderirsen dışarı çıkar. Güvenmediğin projeler için MacTeX veya BasicTeX kur ve projenin motorunu `latexmk` yap. latexmk `openin_any=p` ile çalışır ve bu yolları reddeder.
+- **Ara dosya adları.** Taslak modunda, odak modunda ve önceki `.aux` dosyasını kullanan hızlı geçişlerde Tectonic gizli bir ara dosya üzerinden derler. `\jobname` yine `main` olur, ama `.begbeg/build` içindeki log, PDF ve SyncTeX dosyalarının adı `.~begbeg-main.*` olur.
+- **Gerçek bir Mac'te denenmedi.** Mac sürümü başka bir sistemde derlendi ve yapısı kontrol edildi (universal program, uygulama paketi, zip izinleri). Gatekeeper uyarıları, Chrome uygulama penceresi ve boşta kendiliğinden kapanma macOS'ta denenmedi.
 
 ## Dahil olmayanlar
 

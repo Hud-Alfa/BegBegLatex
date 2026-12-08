@@ -31,6 +31,10 @@ test fixtures next to packages (Go tests); web tests with vitest
 - Tectonic flags: `-X compile <main> --outdir .begbeg/build --keep-intermediates --keep-logs --synctex -Z continue-on-errors` (untrusted mode on unless the project enables shell escape). Fast pass: `--reruns 0`. Full pass: default reruns (bibtex handled by tectonic).
 - latexmk: argument arrays, `-interaction=nonstopmode -file-line-error -synctex=1 -outdir=.begbeg/build`, `-no-shell-escape` default.
 
+## Known engine behaviour
+- Tectonic 0.17 has no job-name option. Draft, focus and fast passes with a previous `.aux` compile through `.~begbeg-<main>`; `\jobname` stays `<main>` but build artefacts are named `.~begbeg-<main>.*`.
+- Tectonic `--untrusted` still reads absolute paths (verified in container). latexmk runs with `openin_any=p`/`openout_any=p`.
+
 ## Continuous compile scheduler (core feature, unit tested)
 - Triggers: file write via API, external file change (polling watcher, 500 ms, no extra deps unless justified), manual Recompile.
 - Debounce (pref `compileDelayMs`, default 800). Never more than one compile per project. If a change arrives during a compile, mark dirty and start one more compile immediately after it finishes with the latest files (coalescing; no kill-restart loop, so big projects still produce PDFs).
