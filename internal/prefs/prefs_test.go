@@ -26,6 +26,7 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 	want.PDFDarkMode = true
 	want.Theme = "system"
 	want.AuthorName = "Ada Lovelace"
+	want.AuthorEmail = "ada@example.com"
 	if err := Save(path, want); err != nil {
 		t.Fatal(err)
 	}
@@ -70,6 +71,23 @@ func TestSaveRejectsInvalid(t *testing.T) {
 		p.AuthorName = name
 		if err := Save(Path(t.TempDir()), p); !errors.Is(err, ErrInvalid) {
 			t.Errorf("authorName %q: %v", name, err)
+		}
+	}
+}
+
+func TestAuthorEmailValidation(t *testing.T) {
+	for email, ok := range map[string]bool{
+		"":                              true,
+		"  ":                            true,
+		" ada@example.com ":             true,
+		"no-at-sign":                    false,
+		"a@b\nc":                        false,
+		"a@" + strings.Repeat("x", 200): false,
+	} {
+		p := Default()
+		p.AuthorEmail = email
+		if err := p.Validate(); (err == nil) != ok {
+			t.Errorf("authorEmail %q: err = %v, want ok = %v", email, err, ok)
 		}
 	}
 }

@@ -47,7 +47,10 @@ func wire(projectsDir, appData string, bus *events.Bus, prefsFn func() prefs.Pre
 		Engine:    eng,
 		History:   hist,
 		Comments:  comments.NewStore(store),
-		Git:       git.NewClient(filepath.Join(appData, "git-hooks")),
+		Git: git.NewClient(filepath.Join(appData, "git-hooks"), git.WithIdentity(func() (string, string) {
+			p := prefsFn()
+			return p.AuthorName, p.AuthorEmail
+		})),
 	}
 	c.stopAuto = autoSnapshots(bus, store, hist, log)
 	return c, nil

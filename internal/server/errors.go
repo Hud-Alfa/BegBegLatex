@@ -47,6 +47,8 @@ func classify(err error) *apiError {
 		return &apiError{http.StatusServiceUnavailable, "git_unavailable", err.Error()}
 	case errors.Is(err, git.ErrUnsafeConfig):
 		return &apiError{http.StatusConflict, "unsafe_repo_config", err.Error()}
+	case errors.Is(err, git.ErrIdentityMissing):
+		return &apiError{http.StatusConflict, "git_identity_missing", err.Error()}
 	case errors.Is(err, git.ErrNotRepo):
 		return &apiError{http.StatusConflict, "not_a_repo", err.Error()}
 	case errors.As(err, &gitErr):

@@ -38,14 +38,28 @@ var ErrUnavailable = errors.New("git is not installed")
 // a config usually comes with a folder the user merely opened, so git is not run there at all.
 var ErrUnsafeConfig = errors.New("repository config is not allowed")
 
+// ErrIdentityMissing is returned by Commit when git has no author identity and none is set
+// in the app's preferences.
+var ErrIdentityMissing = errors.New("Set your name and email in Settings to commit.")
+
 type client struct {
 	bin      string
 	hooksDir string
+	identity func() (name, email string)
+}
+
+// Option configures NewClient.
+type Option func(*client)
+
+// WithIdentity supplies the commit author from the app's preferences. It is called on every
+// commit so changes in Settings apply without a restart.
+func WithIdentity(fn func() (name, email string)) Option {
+	return func(c *client) { c.identity = fn }
 }
 
 // NewClient looks git up in PATH once. hooksDir is an empty directory owned by the app; git
 // runs with it as core.hooksPath so no repository hook ever executes.
-func NewClient(hooksDir string) Client {
+func NewClient(hooksDir string, opts ...Option) Client {
 	bin, _ := exec.LookPath("git")
 	if hooksDir == "" {
 		// An empty core.hooksPath would be relative to the work tree, i.e. the project itself.
@@ -54,7 +68,11 @@ func NewClient(hooksDir string) Client {
 		// A missing directory disables hooks just as well, so the error is not fatal.
 		_ = os.MkdirAll(hooksDir, 0o700)
 	}
-	return &client{bin: bin, hooksDir: hooksDir}
+	c := &client{bin: bin, hooksDir: hooksDir}
+	for _, o := range opts {
+		o(c)
+	}
+	return c
 }
 
 func (c *client) Available() bool { return c.bin != "" }
@@ -82,6 +100,11 @@ var credRE = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@`)
 func Redact(s string) string { return credRE.ReplaceAllString(s, "${1}***@") }
 
 func (c *client) run(ctx context.Context, dir string, timeout time.Duration, args ...string) (string, error) {
+	return c.runWith(ctx, dir, timeout, nil, args...)
+}
+
+// runWith is run plus extra "-c" options placed before the subcommand.
+func (c *client) runWith(ctx context.Context, dir string, timeout time.Duration, extra []string, args ...string) (string, error) {
 	if c.bin == "" {
 		return "", ErrUnavailable
 	}
@@ -102,7 +125,7 @@ func (c *client) run(ctx context.Context, dir string, timeout time.Duration, arg
 		"-c", "diff.external=",
 		"-c", "commit.gpgsign=false",
 		"-c", "tag.gpgsign=false",
-	}, args...)
+	}, append(extra, args...)...)
 	cmd := exec.CommandContext(ctx, c.bin, full...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(),
@@ -392,11 +415,34 @@ func (c *client) Commit(ctx context.Context, dir, message string) (string, error
 	if _, err := c.run(ctx, dir, localTimeout, "add", "-A"); err != nil {
 		return "", err
 	}
-	if _, err := c.run(ctx, dir, localTimeout, "commit", "-m", message); err != nil {
+	var ident []string
+	if c.identity != nil {
+		name, email := c.identity()
+		if name = strings.TrimSpace(name); name != "" {
+			ident = append(ident, "-c", "user.name="+name)
+		}
+		if email = strings.TrimSpace(email); email != "" {
+			ident = append(ident, "-c", "user.email="+email)
+		}
+	}
+	if out, err := c.runWith(ctx, dir, localTimeout, ident, "commit", "-m", message); err != nil {
+		if missingIdentity(out) {
+			return "", ErrIdentityMissing
+		}
 		return "", err
 	}
 	out, err := c.run(ctx, dir, localTimeout, "rev-parse", "HEAD")
 	return strings.TrimSpace(out), err
+}
+
+// missingIdentity recognises git's complaints about an unset name or email (run with LC_ALL=C).
+func missingIdentity(out string) bool {
+	for _, s := range []string{"identity unknown", "unable to auto-detect email address", "empty ident name"} {
+		if strings.Contains(out, s) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *client) Log(ctx context.Context, dir string, limit int) ([]Commit, error) {

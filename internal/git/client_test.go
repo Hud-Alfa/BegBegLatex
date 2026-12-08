@@ -299,3 +299,31 @@ func TestRepoHooksDoNotRun(t *testing.T) {
 		t.Fatal("repository pre-commit hook ran")
 	}
 }
+
+func TestCommitIdentity(t *testing.T) {
+	c, dir := newRepoClient(t)
+	// No identity anywhere: the environment fallbacks set by newRepoClient are removed.
+	for _, k := range []string{"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"} {
+		t.Setenv(k, "")
+		os.Unsetenv(k)
+	}
+	t.Setenv("EMAIL", "")
+	os.Unsetenv("EMAIL")
+	ctx := context.Background()
+	if _, err := c.Init(ctx, dir); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(dir, "main.tex"), []byte("x"), 0o644)
+	if _, err := c.Commit(ctx, dir, "one"); !errors.Is(err, ErrIdentityMissing) {
+		t.Fatalf("got %v, want ErrIdentityMissing", err)
+	}
+
+	c.identity = func() (string, string) { return " Ada Lovelace ", "ada@example.com" }
+	if _, err := c.Commit(ctx, dir, "one"); err != nil {
+		t.Fatal(err)
+	}
+	log, err := c.Log(ctx, dir, 1)
+	if err != nil || len(log) != 1 || log[0].Author != "Ada Lovelace" || log[0].Email != "ada@example.com" {
+		t.Fatalf("log %+v, %v", log, err)
+	}
+}

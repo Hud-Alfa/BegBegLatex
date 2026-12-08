@@ -24,6 +24,8 @@ var (
 	reInputLine   = regexp.MustCompile(`on input line (\d+)`)
 	reBadbox      = regexp.MustCompile(`^(Over|Under)full \\[hv]box .*?(?:at lines? (\d+)|detected at line (\d+)|has occurred while \\output is active)`)
 	reConsole     = regexp.MustCompile(`^(error|warning): (.+?):(\d+): (.*)$`)
+	// An empty \usepackage{} or \input{} makes TeX report a missing file named "" or ".".
+	reNoFileName = regexp.MustCompile("[Ff]ile `\\.?' not found")
 )
 
 // parseTeXLog extracts errors, warnings and badboxes from a TeX log, in both the classic
@@ -94,7 +96,29 @@ func parseTeXLog(log string, prefixes []string) []LogEntry {
 		}
 		stack = scanFiles(line, stack, prefixes)
 	}
-	return dedupe(out)
+	return dedupe(cleanEntries(out))
+}
+
+// cleanEntries tidies messages and drops entries about a file with no name.
+func cleanEntries(entries []LogEntry) []LogEntry {
+	out := entries[:0]
+	for _, e := range entries {
+		e.Message = cleanMessage(e.Message)
+		if reNoFileName.MatchString(e.Message) {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// cleanMessage collapses a doubled final period: LaTeX appends its own to messages that
+// already end in one ("File `x.sty' not found..").
+func cleanMessage(msg string) string {
+	if strings.HasSuffix(msg, "..") && !strings.HasSuffix(msg, "...") {
+		return msg[:len(msg)-1]
+	}
+	return msg
 }
 
 // unwrapLog splits the log into lines and joins lines TeX broke at texWrapWidth.
@@ -244,7 +268,7 @@ func parseTectonicConsole(out string) []LogEntry {
 			entries = append(entries, LogEntry{Level: levelWarning, Message: msg})
 		}
 	}
-	return entries
+	return cleanEntries(entries)
 }
 
 // parseBibtexLog picks the problems out of a BibTeX .blg file.

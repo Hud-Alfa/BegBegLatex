@@ -31,6 +31,8 @@ type Prefs struct {
 	PDFDarkMode       bool `json:"pdfDarkMode"`
 	// AuthorName signs comments and tracked changes; empty means the UI's default.
 	AuthorName string `json:"authorName"`
+	// AuthorEmail is used with AuthorName as the git commit identity; optional.
+	AuthorEmail string `json:"authorEmail"`
 }
 
 // Default returns the prefs used before the user changes anything.
@@ -66,10 +68,19 @@ func (p Prefs) Validate() error {
 		return fmt.Errorf("%w: fullPassIdleMs must be 0-600000", ErrInvalid)
 	case p.CompileTimeoutSec < 0 || p.CompileTimeoutSec > 86_400:
 		return fmt.Errorf("%w: compileTimeoutSec must be 0-86400", ErrInvalid)
-	case len(p.AuthorName) > 200 || strings.ContainsFunc(p.AuthorName, func(r rune) bool { return r < 0x20 || r == 0x7f }):
+	case !printable(p.AuthorName):
 		return fmt.Errorf("%w: authorName must be at most 200 printable characters", ErrInvalid)
+	case !printable(p.AuthorEmail):
+		return fmt.Errorf("%w: authorEmail must be at most 200 printable characters", ErrInvalid)
+	case strings.TrimSpace(p.AuthorEmail) != "" && !strings.Contains(p.AuthorEmail, "@"):
+		return fmt.Errorf("%w: authorEmail must contain @", ErrInvalid)
 	}
 	return nil
+}
+
+func printable(s string) bool {
+	s = strings.TrimSpace(s)
+	return len(s) <= 200 && !strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f })
 }
 
 // Path returns the prefs file location inside appDataDir.

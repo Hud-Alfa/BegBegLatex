@@ -146,3 +146,30 @@ func TestCollectWithoutPDFReportsAnError(t *testing.T) {
 		t.Fatalf("result %+v", res)
 	}
 }
+
+func TestParseLogDoubledPeriodAndNamelessFile(t *testing.T) {
+	entries := parseTeXLog(readFixture(t, "missing-files.log"), nil)
+	e, ok := find(entries, "File `missing.sty' not found")
+	if !ok || e.Message != "LaTeX Error: File `missing.sty' not found." {
+		t.Fatalf("missing.sty entry: %+v", entries)
+	}
+	if _, ok := find(entries, "File `.' not found"); ok {
+		t.Fatalf("entry for an empty file name kept: %+v", entries)
+	}
+	if _, ok := find(entries, "Emergency stop"); !ok {
+		t.Fatalf("lost the following error: %+v", entries)
+	}
+}
+
+func TestCleanMessage(t *testing.T) {
+	for in, want := range map[string]string{
+		"not found..": "not found.",
+		"not found.":  "not found.",
+		"wait...":     "wait...",
+		"no period":   "no period",
+	} {
+		if got := cleanMessage(in); got != want {
+			t.Errorf("cleanMessage(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
