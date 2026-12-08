@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -23,6 +24,8 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 	want.Keymap = "vim"
 	want.CompileDelayMs = 300
 	want.PDFDarkMode = true
+	want.Theme = "system"
+	want.AuthorName = "Ada Lovelace"
 	if err := Save(path, want); err != nil {
 		t.Fatal(err)
 	}
@@ -61,5 +64,12 @@ func TestSaveRejectsInvalid(t *testing.T) {
 	p.Keymap = "nano"
 	if err := Save(Path(t.TempDir()), p); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("got %v", err)
+	}
+	for _, name := range []string{strings.Repeat("a", 201), "Ada\nEvil"} {
+		p := Default()
+		p.AuthorName = name
+		if err := Save(Path(t.TempDir()), p); !errors.Is(err, ErrInvalid) {
+			t.Errorf("authorName %q: %v", name, err)
+		}
 	}
 }

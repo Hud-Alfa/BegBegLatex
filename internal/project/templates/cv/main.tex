@@ -1,0 +1,30 @@
+\documentclass[11pt]{article}
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[T1]{fontenc}
+\fi
+\usepackage[margin=2cm]{geometry}
+\usepackage{hyperref}
+
+\pagestyle{empty}
+\setlength{\parindent}{0pt}
+
+\newcommand{\cvsection}[1]{\vspace{1em}{\large\bfseries #1}\\[-0.6em]\rule{\textwidth}{0.4pt}\par\smallskip}
+\newcommand{\cventry}[3]{\textbf{#1} \hfill #2\\ #3\par\smallskip}
+
+\begin{document}
+
+{\LARGE\bfseries Your Name}\\[0.3em]
+City, Country \textbar{} \href{mailto:you@example.com}{you@example.com} \textbar{} \url{https://example.com}
+
+\cvsection{Experience}
+\cventry{Software Engineer, Company}{2022 -- present}{Built and maintained internal tools.}
+\cventry{Intern, Another Company}{2021}{Worked on data pipelines.}
+
+\cvsection{Education}
+\cventry{B.Sc. Computer Science, University}{2017 -- 2021}{Thesis on typesetting.}
+
+\cvsection{Skills}
+\LaTeX, Python, JavaScript
+
+\end{document}

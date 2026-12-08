@@ -1,0 +1,41 @@
+\documentclass[12pt,a4paper]{report}
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[T1]{fontenc}
+\fi
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{hyperref}
+
+\title{Thesis Title}
+\author{Author Name}
+\date{\today}
+
+\begin{document}
+
+\begin{titlepage}
+  \centering
+  \vspace*{3cm}
+  {\Huge\bfseries Thesis Title\par}
+  \vspace{2cm}
+  {\Large Author Name\par}
+  \vfill
+  {\large University Name \\ \today\par}
+\end{titlepage}
+
+\begin{abstract}
+A summary of the thesis.
+\end{abstract}
+
+\tableofcontents
+
+\input{introduction}
+
+\chapter{Conclusion}
+Concluding remarks.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

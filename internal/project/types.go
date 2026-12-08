@@ -21,7 +21,12 @@ type Project struct {
 	Path      string    `json:"path"`
 	UpdatedAt time.Time `json:"updatedAt"`
 	MainFile  string    `json:"mainFile"`
+	// Skipped lists archive entries Import left out (unsafe names, links, .git, too large).
+	Skipped []string `json:"skipped,omitempty"`
 }
+
+// Templates are the ids accepted by Store.Create.
+var Templates = []string{"blank", "article", "report", "beamer", "letter", "cv", "thesis", "book", "poster"}
 
 // Engine selects the compiler toolchain. EngineAuto currently means tectonic.
 type Engine string
@@ -70,7 +75,8 @@ type Store interface {
 	Create(name, template string) (Project, error)
 	Rename(id, name string) (Project, error)
 	Duplicate(id string) (Project, error)
-	// Remove moves the project to the OS trash where possible, else to .begbeg-trash.
+	// Remove moves a project under projectsDir to the app's trash folder; an external folder is
+	// only unregistered.
 	Remove(id string) error
 	// OpenFolder registers an existing folder as a project without moving it.
 	OpenFolder(path string) (Project, error)
@@ -90,4 +96,9 @@ type Store interface {
 	Delete(id, rel string) error
 	// Upload stores one uploaded file named name under dir ("" = root) and returns its path.
 	Upload(id, dir, name string, r io.Reader) (string, error)
+
+	// Watch starts polling the project for external changes while at least one subscriber
+	// holds it; every Watch needs a matching Unwatch.
+	Watch(id string) error
+	Unwatch(id string)
 }

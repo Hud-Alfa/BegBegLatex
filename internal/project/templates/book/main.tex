@@ -1,0 +1,28 @@
+\documentclass[11pt]{book}
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[T1]{fontenc}
+\fi
+\usepackage{hyperref}
+
+\title{Book Title}
+\author{Author Name}
+\date{\today}
+
+\begin{document}
+
+\frontmatter
+\maketitle
+\tableofcontents
+
+\mainmatter
+\input{chapter1}
+
+\chapter{Second Chapter}
+More content.
+
+\backmatter
+\chapter{Afterword}
+Closing words.
+
+\end{document}

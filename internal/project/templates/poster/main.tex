@@ -1,0 +1,39 @@
+\RequirePackage{fix-cm}
+\documentclass{article}
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[T1]{fontenc}
+\fi
+\usepackage[a1paper,margin=2cm]{geometry}
+\usepackage{multicol}
+\usepackage{xcolor}
+
+\pagestyle{empty}
+\setlength{\columnsep}{2cm}
+\newcommand{\postersection}[1]{\par\bigskip{\color{blue!60!black}\fontsize{48}{58}\selectfont\bfseries #1\par}\medskip}
+
+\begin{document}
+\fontsize{28}{36}\selectfont
+
+\begin{center}
+  {\fontsize{90}{108}\selectfont\bfseries Poster Title\par}
+  \vspace{1cm}
+  {\fontsize{40}{48}\selectfont Author Name \quad Institution\par}
+\end{center}
+\vspace{2cm}
+
+\begin{multicols}{3}
+\postersection{Introduction}
+Describe the problem and why it matters.
+
+\postersection{Method}
+Explain the approach.
+
+\postersection{Results}
+Show the main findings.
+
+\postersection{Conclusion}
+Summarize the take-away.
+\end{multicols}
+
+\end{document}

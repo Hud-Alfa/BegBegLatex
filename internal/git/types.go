@@ -8,7 +8,9 @@ type FileStatus struct {
 	Path     string `json:"path"`
 	Index    string `json:"index"`
 	Worktree string `json:"worktree"`
-	From     string `json:"from,omitempty"` // original path of a rename or copy
+	// Status is the two-letter porcelain code without padding ("M", "??", "MM").
+	Status string `json:"status"`
+	From   string `json:"from,omitempty"` // original path of a rename or copy
 }
 
 // Status is GET .../git/status. Only IsRepo is set when the folder is not a repository.
@@ -29,6 +31,8 @@ type Commit struct {
 	Email   string `json:"email"`
 	Date    string `json:"date"`
 	Subject string `json:"subject"`
+	Message string `json:"message"` // same as Subject; the UI reads either
+
 }
 
 // Client runs git with GIT_TERMINAL_PROMPT=0 and argument arrays only.

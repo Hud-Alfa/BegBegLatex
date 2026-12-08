@@ -1,0 +1,23 @@
+\documentclass[11pt]{letter}
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[T1]{fontenc}
+\fi
+\usepackage[margin=2.5cm]{geometry}
+
+\signature{Your Name}
+\address{Your Street 1 \\ 12345 City}
+
+\begin{document}
+
+\begin{letter}{Recipient Name \\ Company \\ Street 2 \\ 67890 City}
+
+\opening{Dear Recipient,}
+
+This is the body of the letter.
+
+\closing{Kind regards,}
+
+\end{letter}
+
+\end{document}

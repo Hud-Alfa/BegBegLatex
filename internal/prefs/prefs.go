@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/begbeglatex/begbeglatex/internal/fsutil"
 )
@@ -28,6 +29,8 @@ type Prefs struct {
 	CompileTimeoutSec int  `json:"compileTimeoutSec"`
 	Spellcheck        bool `json:"spellcheck"`
 	PDFDarkMode       bool `json:"pdfDarkMode"`
+	// AuthorName signs comments and tracked changes; empty means the UI's default.
+	AuthorName string `json:"authorName"`
 }
 
 // Default returns the prefs used before the user changes anything.
@@ -63,6 +66,8 @@ func (p Prefs) Validate() error {
 		return fmt.Errorf("%w: fullPassIdleMs must be 0-600000", ErrInvalid)
 	case p.CompileTimeoutSec < 0 || p.CompileTimeoutSec > 86_400:
 		return fmt.Errorf("%w: compileTimeoutSec must be 0-86400", ErrInvalid)
+	case len(p.AuthorName) > 200 || strings.ContainsFunc(p.AuthorName, func(r rune) bool { return r < 0x20 || r == 0x7f }):
+		return fmt.Errorf("%w: authorName must be at most 200 printable characters", ErrInvalid)
 	}
 	return nil
 }

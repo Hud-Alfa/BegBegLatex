@@ -1,0 +1,39 @@
+\documentclass[11pt]{article}
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[T1]{fontenc}
+\fi
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{hyperref}
+
+\title{Article Title}
+\author{Author Name}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A short summary of the article.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+This template shows sections, an equation and a citation~\cite{knuth1984}.
+
+\section{Method}
+The energy of a body at rest is given in Equation~\eqref{eq:energy}.
+\begin{equation}
+  E = mc^2
+  \label{eq:energy}
+\end{equation}
+
+\section{Conclusion}
+See Section~\ref{sec:intro} for the motivation.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

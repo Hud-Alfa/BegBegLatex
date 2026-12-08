@@ -1,0 +1,41 @@
+\documentclass[11pt]{report}
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[T1]{fontenc}
+\fi
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+
+\title{Report Title}
+\author{Author Name}
+\date{\today}
+
+\begin{document}
+\maketitle
+\tableofcontents
+
+\chapter{Introduction}
+This report is split into chapters. Background reading: \cite{lamport1994}.
+
+\chapter{Results}
+\begin{table}[ht]
+  \centering
+  \begin{tabular}{lr}
+    \toprule
+    Item & Value \\
+    \midrule
+    A & 1.0 \\
+    B & 2.5 \\
+    \bottomrule
+  \end{tabular}
+  \caption{Sample results.}
+  \label{tab:results}
+\end{table}
+Table~\ref{tab:results} lists the results.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
