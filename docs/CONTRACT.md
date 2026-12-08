@@ -77,5 +77,14 @@ GET  /api/events                        # SSE: {type:'compile', projectId, state
 - History: list `[{id, createdAt, label?, auto?}]`, snapshot `{files:{path:text}}`.
 - SyncTeX: forward `{page, x, y, w, h}` (points, top-left origin, y = baseline), inverse `{file, line, column?}`.
 
+## Auth (revised after security review)
+- The server keeps the 256-bit session token in memory (and in the 0600 lock file for the single-instance handshake only). No cookies.
+- Launch: the server mints a one-time launch nonce (128-bit, single use, 60 s TTL) and opens `http://127.0.0.1:<port>/#n=<nonce>`. The fragment never reaches the server, Referer or logs; argv only ever shows a nonce that dies on first use.
+- UI boot: read `n` from `location.hash`, immediately `history.replaceState` it away, `POST /api/session {nonce}` → `{token}`; store in `sessionStorage` (`begbeg.token`). On reload the stored token is reused. Without a valid token the UI shows "Open BegBegLatex from the app to continue".
+- Every API request sends `X-BegBeg-Token`. `/api/session` is the only unauthenticated route (besides static files) and is rate limited.
+- SSE: `GET /api/events` with the header, read through `fetch` + `ReadableStream` (EventSource can't send headers). On (re)connect the UI fetches `GET /api/projects/{id}/status` (`{state, phase, buildId, durationMs, counts}`) and reloads log + PDF if buildId changed.
+- PDF and downloads (pdf, export zip): `fetch` with the header → `arrayBuffer`/`Blob` → pdf.js `data` / object URL. No token in URLs.
+- Second launch: the new process reads the lock file (same user, 0600), calls `POST /api/launch-nonce` with the token header, and opens the browser with that nonce.
+
 ## Security baseline
 Bind 127.0.0.1 only. Random 256-bit session token required on every API call; Host and Origin checks (DNS rebinding / CSRF). No CORS. Child processes with argument arrays only, never a shell. Shell escape off by default. Strict CSP on the UI (no remote scripts). Git credentials never read or stored. Tectonic download over HTTPS with hash check.
