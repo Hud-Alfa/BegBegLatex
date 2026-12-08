@@ -33,7 +33,8 @@ func (s *store) resolve(id, rel string, allowRoot bool) (root, abs, clean string
 }
 
 // markSelf records that the store is about to change rel (a file or a whole subtree), so the
-// watcher does not report the store's own writes as external changes.
+// watcher does not report the store's own writes as external changes. Writers call it before
+// and after the write: a slow write would otherwise outlast the window.
 func (s *store) markSelf(id, rel string) {
 	s.selfMu.Lock()
 	defer s.selfMu.Unlock()
@@ -170,6 +171,7 @@ func (s *store) WriteFile(id, rel string, data []byte) error {
 	if err := fsutil.WriteFileAtomic(abs, data, perm); err != nil {
 		return err
 	}
+	s.markSelf(id, clean)
 	s.changed(id)
 	return nil
 }
@@ -186,6 +188,7 @@ func (s *store) Mkdir(id, rel string) error {
 	if err := os.MkdirAll(abs, 0o755); err != nil {
 		return err
 	}
+	s.markSelf(id, clean)
 	s.changed(id)
 	return nil
 }
@@ -220,6 +223,8 @@ func (s *store) Move(id, from, to string) error {
 	if err := os.Rename(src, dst); err != nil {
 		return err
 	}
+	s.markSelf(id, cleanFrom)
+	s.markSelf(id, cleanTo)
 	s.changed(id)
 	return nil
 }
@@ -236,6 +241,7 @@ func (s *store) Delete(id, rel string) error {
 	if err := os.RemoveAll(abs); err != nil {
 		return err
 	}
+	s.markSelf(id, clean)
 	s.changed(id)
 	return nil
 }
@@ -276,6 +282,7 @@ func (s *store) Upload(id, dir, name string, r io.Reader) (string, error) {
 	if err := writeStream(abs, r, MaxFileSize); err != nil {
 		return "", err
 	}
+	s.markSelf(id, clean)
 	s.changed(id)
 	return clean, nil
 }

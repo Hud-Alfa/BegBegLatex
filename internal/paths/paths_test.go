@@ -39,6 +39,9 @@ func TestClean(t *testing.T) {
 		{".BegBeg/project.json", "windows"},
 		{`.begbeg\build`, "darwin"},
 		{"./.begbeg", "darwin"},
+		{".git/config", "darwin"},
+		{"sub/.GIT/hooks/pre-commit", "windows"},
+		{"GIT~1/config", "windows"},
 		{"a\x00b", "darwin"},
 		{".. /x", "windows"},
 		{"x/..../y", "windows"},
@@ -96,6 +99,27 @@ func TestResolveSymlinkEscape(t *testing.T) {
 		if _, _, err := Resolve(root, rel); !errors.Is(err, ErrUnsafe) {
 			t.Errorf("Resolve(%q) = %v; want ErrUnsafe", rel, err)
 		}
+	}
+}
+
+func TestMetaDirReplacesLinks(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, ".begbeg")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	d, err := MetaDir(root, "build")
+	if err != nil || d != filepath.Join(root, ".begbeg", "build") {
+		t.Fatalf("MetaDir = %q, %v", d, err)
+	}
+	if fi, err := os.Lstat(filepath.Join(root, ".begbeg")); err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf(".begbeg is not a plain folder: %v %v", fi, err)
+	}
+	if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+		t.Fatalf("wrote through the link: %v", entries)
+	}
+	if _, _, err := Resolve(root, "x/.git/config"); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf(".git reachable: %v", err)
 	}
 }
 

@@ -184,7 +184,11 @@ func (m *manager) install(d *download) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("no Tectonic build for %s", m.platform)
 	}
-	if err := os.MkdirAll(m.dir, 0o755); err != nil {
+	// Private: whoever can replace the binary runs code as the user on the next compile.
+	if err := os.MkdirAll(m.dir, 0o700); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(m.dir, 0o700); err != nil {
 		return "", err
 	}
 	archive, err := m.fetch(d, a)

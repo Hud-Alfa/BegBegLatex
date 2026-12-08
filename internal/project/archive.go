@@ -16,6 +16,9 @@ import (
 // MaxImportTotal caps the uncompressed size of an imported archive.
 const MaxImportTotal = 2 << 30
 
+// MaxImportEntries caps the number of entries in an imported archive.
+const MaxImportEntries = 50_000
+
 func (s *store) Import(name string, r io.ReaderAt, size int64) (Project, error) {
 	if strings.TrimSpace(name) == "" {
 		name = "Imported project"
@@ -27,6 +30,9 @@ func (s *store) Import(name string, r io.ReaderAt, size int64) (Project, error) 
 	zr, err := zip.NewReader(r, size)
 	if err != nil {
 		return Project{}, fmt.Errorf("%w: not a zip archive: %v", ErrInvalid, err)
+	}
+	if len(zr.File) > MaxImportEntries {
+		return Project{}, fmt.Errorf("%w: archive has more than %d entries", ErrInvalid, MaxImportEntries)
 	}
 	id := newID()
 	root := filepath.Join(s.projectsDir, id)
@@ -73,8 +79,8 @@ func commonTop(files []*zip.File) string {
 }
 
 // extract writes the archive into the empty folder root. Unsafe names, links, .git and
-// .begbeg content, oversized files and duplicates are skipped and reported; entries past the
-// total size cap are skipped too.
+// .begbeg content, oversized files, duplicates and entries whose path runs through a file
+// are skipped and reported; entries past the total size cap are skipped too.
 func extract(zr *zip.Reader, root string) ([]string, error) {
 	strip := commonTop(zr.File)
 	var skipped []string
@@ -85,16 +91,17 @@ func extract(zr *zip.Reader, root string) ([]string, error) {
 			continue
 		}
 		name = strings.TrimPrefix(name, strip)
-		rel, err := paths.Clean(name, false)
-		if err != nil || hasGitSegment(rel) {
+		target, _, err := paths.Resolve(root, name)
+		if err != nil {
 			skipped = append(skipped, f.Name)
 			continue
 		}
-		target := filepath.Join(root, filepath.FromSlash(rel))
 		mode := f.Mode()
 		switch {
 		case mode.IsDir():
-			if err := os.MkdirAll(target, 0o755); err != nil {
+			if err := mkdirEntry(root, target); err == errSkip {
+				skipped = append(skipped, f.Name)
+			} else if err != nil {
 				return nil, err
 			}
 			continue
@@ -105,7 +112,7 @@ func extract(zr *zip.Reader, root string) ([]string, error) {
 			skipped = append(skipped, f.Name)
 			continue
 		}
-		n, err := extractFile(f, target)
+		n, err := extractFile(f, root, target)
 		if err == errSkip {
 			skipped = append(skipped, f.Name)
 			continue
@@ -118,19 +125,25 @@ func extract(zr *zip.Reader, root string) ([]string, error) {
 	return skipped, nil
 }
 
-func hasGitSegment(rel string) bool {
-	for seg := range strings.SplitSeq(rel, "/") {
-		if strings.EqualFold(seg, ".git") {
-			return true
-		}
-	}
-	return false
-}
-
 var errSkip = errors.New("skip entry")
 
-func extractFile(f *zip.File, target string) (int64, error) {
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+// mkdirEntry creates dir below root, or reports errSkip when an earlier entry put a file
+// where one of its folders goes ("a" as a file, then "a/b.tex").
+func mkdirEntry(root, dir string) error {
+	err := os.MkdirAll(dir, 0o755)
+	if err == nil {
+		return nil
+	}
+	for p := dir; p != root && len(p) > len(root); p = filepath.Dir(p) {
+		if fi, lerr := os.Lstat(p); lerr == nil && !fi.IsDir() {
+			return errSkip
+		}
+	}
+	return err
+}
+
+func extractFile(f *zip.File, root, target string) (int64, error) {
+	if err := mkdirEntry(root, filepath.Dir(target)); err != nil {
 		return 0, err
 	}
 	out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)

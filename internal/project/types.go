@@ -103,4 +103,8 @@ type Store interface {
 	// holds it; every Watch needs a matching Unwatch.
 	Watch(id string) error
 	Unwatch(id string)
+	// SetCompiling tells the watcher a compile is running. Changes it sees then, and for
+	// CompileQuiet after, are still published as fs events but do not call onChange: they
+	// are mostly the engine's own writes, and reacting to them would recompile in a loop.
+	SetCompiling(id string, running bool)
 }

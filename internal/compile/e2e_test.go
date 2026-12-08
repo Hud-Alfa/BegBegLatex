@@ -70,14 +70,14 @@ func TestE2ETectonic(t *testing.T) {
 
 	s.CompileNow("p", true)
 	cold := wait("first full pass")
-	pdf, _, ok := s.LastPDF("p")
+	pdf, build, ok := s.LastPDF("p")
 	if !ok {
 		t.Fatal("no PDF")
 	}
 	if b, _ := os.ReadFile(pdf); !bytes.HasPrefix(b, []byte("%PDF")) {
 		t.Fatalf("%s is not a PDF", pdf)
 	}
-	if _, err := os.Stat(filepath.Join(proj, ".begbeg", "build", lastSynctexName)); err != nil {
+	if _, err := os.Stat(servedSynctex(filepath.Dir(pdf), build)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(proj, ".~begbeg-main.tex")); err == nil {
@@ -87,13 +87,19 @@ func TestE2ETectonic(t *testing.T) {
 	// An edit: fast pass (--reruns 0) that still resolves references through the kept .aux.
 	main := filepath.Join(proj, "main.tex")
 	src, _ := os.ReadFile(main)
-	os.WriteFile(main, bytes.Replace(src, []byte("See Section"), []byte("Edited. See Section"), 1), 0o644)
+	src = bytes.Replace(src, []byte("See Section"), []byte("Edited. See Section"), 1)
+	src = bytes.Replace(src, []byte(`\begin{document}`), []byte(`\begin{document}\typeout{BEGBEG-JOB:\jobname}`), 1)
+	os.WriteFile(main, src, 0o644)
 	s.Notify("p")
 	fast := wait("fast pass after an edit")
 	if fast.Phase != string(PhaseFast) {
 		t.Fatalf("phase %s", fast.Phase)
 	}
 	res, _ := s.LastResult("p")
+	// The fast pass runs the wrapper main; the document still sees its own job name.
+	if !strings.Contains(res.Log, "BEGBEG-JOB:main") {
+		t.Fatalf("\\jobname differs in the fast pass:\n%s", tail(res.Log))
+	}
 	for _, e := range res.Entries {
 		if strings.Contains(e.Message, "undefined") {
 			t.Fatalf("fast pass lost references: %+v", e)

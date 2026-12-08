@@ -21,6 +21,27 @@ type watcher struct {
 	stop chan struct{}
 }
 
+// CompileQuiet is how long after a compile the watcher still ignores changes for onChange.
+const CompileQuiet = time.Second
+
+func (s *store) SetCompiling(id string, running bool) {
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
+	if running {
+		s.compiling[id] = time.Time{}
+	} else {
+		s.compiling[id] = time.Now()
+	}
+}
+
+// compileQuiet reports whether a compile of id is running or ended within CompileQuiet.
+func (s *store) compileQuiet(id string) bool {
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
+	ended, ok := s.compiling[id]
+	return ok && (ended.IsZero() || time.Since(ended) < CompileQuiet)
+}
+
 func (s *store) Watch(id string) error {
 	root, err := s.Dir(id)
 	if err != nil {
@@ -121,7 +142,9 @@ func (s *store) poll(id, root string, stop <-chan struct{}, prev map[string]file
 		if s.bus != nil {
 			s.bus.Publish(events.Event{Type: events.TypeFS, ProjectID: id, Paths: external})
 		}
-		s.onChange(id)
+		if !s.compileQuiet(id) {
+			s.onChange(id)
+		}
 	}
 }
 

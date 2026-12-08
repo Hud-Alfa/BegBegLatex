@@ -44,6 +44,7 @@ echo "error: main.tex:8: Undefined control sequence"
 const fakeLatexmk = `#!/bin/sh
 printf '%s\n' "$@" > "$REC/args"
 echo "$PATH" > "$REC/path"
+echo "$openin_any $openout_any" > "$REC/paranoid"
 job=""
 outdir=""
 for a in "$@"; do
@@ -97,12 +98,14 @@ func TestTectonicRunnerFastPassWithWrapper(t *testing.T) {
 	f := newRunnerFixture(t, fakeTectonic)
 	s := project.DefaultSettings()
 	s.Draft, s.FocusMode = true, true
+	os.MkdirAll(f.out, 0o755)
+	os.WriteFile(filepath.Join(f.out, "main.aux"), nil, 0o644)
 	res, err := tectonicRunner{eng: fakeEngine{path: f.bin}}.Run(context.Background(), f.job(PhaseFast, s))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	wantArgs := []string{"-X", "compile", ".~begbeg-main.tex", "--outdir", f.out, "--keep-intermediates", "--keep-logs",
+	wantArgs := []string{"-X", "compile", "./.~begbeg-main.tex", "--outdir", f.out, "--keep-intermediates", "--keep-logs",
 		"--synctex", "-Z", "continue-on-errors", "--untrusted", "--reruns", "0"}
 	if got := strings.Fields(f.recorded(t, "args")); strings.Join(got, " ") != strings.Join(wantArgs, " ") {
 		t.Fatalf("args\n got %q\nwant %q", got, wantArgs)
@@ -115,6 +118,7 @@ func TestTectonicRunnerFastPassWithWrapper(t *testing.T) {
 		`\def\input@path{{"` + f.out + `/"}}`,
 		`\PassOptionsToPackage{draft}{graphicx}`,
 		`\includeonly{chapters/one}`,
+		`\edef\jobname{\detokenize{main}}`,
 		`\input{main.tex}`,
 	} {
 		if !strings.Contains(wrapper, want) {
@@ -151,9 +155,124 @@ func TestTectonicRunnerFullPassOptions(t *testing.T) {
 	if !strings.Contains(args, "shell-escape") {
 		t.Fatalf("shell escape not passed:\n%s", args)
 	}
-	// Without draft or focus the wrapper only adds the build dir to \input@path.
-	if wrapper := f.recorded(t, "main-seen"); strings.Contains(wrapper, "draft") || strings.Contains(wrapper, "includeonly") {
-		t.Fatalf("wrapper:\n%s", wrapper)
+	// Without draft or focus a full pass compiles the main file itself, so \jobname is
+	// untouched.
+	if seen := f.recorded(t, "main-seen"); seen != `\documentclass{article}` || !strings.Contains(args, "\n./main.tex\n") {
+		t.Fatalf("compiled %q with\n%s", seen, args)
+	}
+}
+
+func TestTectonicFastPassUsesWrapperOnlyWithPreviousAux(t *testing.T) {
+	f := newRunnerFixture(t, fakeTectonic)
+	r := tectonicRunner{eng: fakeEngine{path: f.bin}}
+	if _, err := r.Run(context.Background(), f.job(PhaseFast, project.DefaultSettings())); err != nil {
+		t.Fatal(err)
+	}
+	if args := f.recorded(t, "args"); !strings.Contains(args, "\n./main.tex\n") {
+		t.Fatalf("first fast pass used a wrapper:\n%s", args)
+	}
+	os.WriteFile(filepath.Join(f.out, "main.aux"), nil, 0o644)
+	if _, err := r.Run(context.Background(), f.job(PhaseFast, project.DefaultSettings())); err != nil {
+		t.Fatal(err)
+	}
+	if seen := f.recorded(t, "main-seen"); !strings.Contains(seen, `\input@path`) || strings.Contains(seen, "draft") {
+		t.Fatalf("wrapper:\n%s", seen)
+	}
+}
+
+func TestMainFileIsNeverAnOption(t *testing.T) {
+	for _, script := range []string{fakeTectonic, fakeLatexmk} {
+		f := newRunnerFixture(t, script)
+		os.WriteFile(filepath.Join(f.proj, "-pdflatex=sh x.sh #.tex"), []byte("x"), 0o644)
+		job := f.job(PhaseFull, project.DefaultSettings())
+		job.MainFile = "-pdflatex=sh x.sh #.tex"
+		var err error
+		if script == fakeTectonic {
+			_, err = tectonicRunner{eng: fakeEngine{path: f.bin}}.Run(context.Background(), job)
+		} else {
+			_, err = latexmkRunner{path: f.bin}.Run(context.Background(), job)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range strings.Split(f.recorded(t, "args"), "\n") {
+			if strings.HasPrefix(a, "-pdflatex") {
+				t.Fatalf("main file passed as an option: %q", a)
+			}
+		}
+	}
+}
+
+func TestWrapperDoesNotFollowAPlantedLink(t *testing.T) {
+	f := newRunnerFixture(t, fakeTectonic)
+	victim := filepath.Join(t.TempDir(), "victim.tex")
+	os.WriteFile(victim, []byte("keep"), 0o644)
+	if err := os.Symlink(victim, filepath.Join(f.proj, ".~begbeg-main.tex")); err != nil {
+		t.Fatal(err)
+	}
+	s := project.DefaultSettings()
+	s.Draft = true
+	if _, err := (tectonicRunner{eng: fakeEngine{path: f.bin}}).Run(context.Background(), f.job(PhaseFull, s)); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "keep" {
+		t.Fatalf("wrote through the link: %q", b)
+	}
+	if !strings.Contains(f.recorded(t, "main-seen"), "draft") {
+		t.Fatal("wrapper not used")
+	}
+	if _, err := os.Lstat(filepath.Join(f.proj, ".~begbeg-main.tex")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("wrapper left in the project")
+	}
+}
+
+func TestBuildDirLinksAreNotFollowed(t *testing.T) {
+	f := newRunnerFixture(t, fakeTectonic)
+	outside := t.TempDir()
+	os.WriteFile(filepath.Join(outside, "main.pdf"), []byte("keep"), 0o644)
+	if err := os.Symlink(outside, filepath.Join(f.proj, ".begbeg")); err != nil {
+		t.Fatal(err)
+	}
+	r := tectonicRunner{eng: fakeEngine{path: f.bin}}
+	if _, err := r.Run(context.Background(), f.job(PhaseFull, project.DefaultSettings())); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(filepath.Join(f.proj, ".begbeg")); err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		t.Fatalf(".begbeg is still a link: %v %v", fi, err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(outside, "main.pdf")); string(b) != "keep" {
+		t.Fatalf("cleared a file outside the project: %q", b)
+	}
+
+	// A link inside the build dir is removed before outputs are cleared or written.
+	victim := filepath.Join(outside, "victim.log")
+	os.WriteFile(victim, []byte("keep"), 0o644)
+	os.Remove(filepath.Join(f.out, "main.log"))
+	if err := os.Symlink(victim, filepath.Join(f.out, "main.log")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Run(context.Background(), f.job(PhaseFull, project.DefaultSettings())); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "keep" {
+		t.Fatalf("followed a link in the build dir: %q", b)
+	}
+}
+
+func TestRemoveStaleWrappers(t *testing.T) {
+	f := newRunnerFixture(t, fakeTectonic)
+	os.WriteFile(filepath.Join(f.proj, "chapters", "book.tex"), []byte("x"), 0o644)
+	for _, p := range []string{".~begbeg-main.tex", "chapters/.~begbeg-book.tex"} {
+		os.WriteFile(filepath.Join(f.proj, p), []byte("x"), 0o644)
+	}
+	removeStaleWrappers(f.proj, "chapters/book.tex")
+	for _, p := range []string{".~begbeg-main.tex", "chapters/.~begbeg-book.tex"} {
+		if _, err := os.Stat(filepath.Join(f.proj, p)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s left", p)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(f.proj, "main.tex")); err != nil {
+		t.Fatal("removed a real file")
 	}
 }
 
@@ -207,15 +326,15 @@ func TestLatexmkRunnerArgs(t *testing.T) {
 	}
 	args := strings.Split(strings.TrimSpace(f.recorded(t, "args")), "\n")
 	want := []string{"-norc", "-no-shell-escape", "-pdfxe", "-interaction=nonstopmode", "-file-line-error",
-		"-synctex=1", "-outdir=" + f.out, "-f", "-e", "$max_repeat=1", "-jobname=main", ".~begbeg-main.tex"}
+		"-synctex=1", "-outdir=" + f.out, "-f", "-e", "$max_repeat=1", `-usepretex=\PassOptionsToPackage{draft}{graphicx}`, "./main.tex"}
 	if strings.Join(args, " ") != strings.Join(want, " ") {
 		t.Fatalf("args\n got %q\nwant %q", args, want)
 	}
 	if !strings.HasPrefix(f.recorded(t, "path"), filepath.Dir(f.bin)+":") {
 		t.Fatalf("latexmk's directory is not first on PATH: %s", f.recorded(t, "path"))
 	}
-	if wrapper := f.recorded(t, "main-seen"); strings.Contains(wrapper, "input@path") || !strings.Contains(wrapper, "draft") {
-		t.Fatalf("wrapper:\n%s", wrapper)
+	if got := strings.TrimSpace(f.recorded(t, "paranoid")); got != "p p" {
+		t.Fatalf("openin_any/openout_any = %q", got)
 	}
 	if !res.OK || res.PDFPath != filepath.Join(f.out, "main.pdf") {
 		t.Fatalf("result %+v", res)
@@ -230,7 +349,7 @@ func TestLatexmkRunnerArgs(t *testing.T) {
 	}
 	args = strings.Split(strings.TrimSpace(f.recorded(t, "args")), "\n")
 	want = []string{"-shell-escape", "-pdf", "-interaction=nonstopmode", "-file-line-error",
-		"-synctex=1", "-outdir=" + f.out, "-halt-on-error", "-bibtex-", "main.tex"}
+		"-synctex=1", "-outdir=" + f.out, "-halt-on-error", "-bibtex-", "./main.tex"}
 	if strings.Join(args, " ") != strings.Join(want, " ") {
 		t.Fatalf("args\n got %q\nwant %q", args, want)
 	}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -16,6 +17,15 @@ import (
 
 // Reserved is the per-project metadata folder. Clients can never address it.
 const Reserved = ".begbeg"
+
+// gitDir is reserved at any depth: writing .git/config or a hook would let a client run
+// programs the next time git runs in the project.
+const gitDir = ".git"
+
+// isGitDir also catches "GIT~1", the 8.3 short name Windows may give ".git".
+func isGitDir(seg string) bool {
+	return strings.EqualFold(seg, gitDir) || strings.EqualFold(seg, "git~1")
+}
 
 // MaxLen caps the length of a client path.
 const MaxLen = 1024
@@ -70,6 +80,9 @@ func clean(rel string, allowEmpty bool, goos string) (string, error) {
 				return "", reject(rel, "reserved device name")
 			}
 		}
+		if isGitDir(s) {
+			return "", reject(rel, "the .git folder is reserved")
+		}
 		segs = append(segs, s)
 	}
 	if len(segs) == 0 {
@@ -117,9 +130,12 @@ func resolve(root, rel string, allowEmpty bool) (string, string, error) {
 	if err != nil || inside == ".." || strings.HasPrefix(inside, ".."+string(filepath.Separator)) || filepath.IsAbs(inside) {
 		return "", "", reject(rel, "path leaves the project")
 	}
-	first, _, _ := strings.Cut(inside, string(filepath.Separator))
-	if strings.EqualFold(first, Reserved) {
+	segs := strings.Split(inside, string(filepath.Separator))
+	if strings.EqualFold(segs[0], Reserved) {
 		return "", "", reject(rel, "the .begbeg folder is reserved")
+	}
+	if slices.ContainsFunc(segs, isGitDir) {
+		return "", "", reject(rel, "the .git folder is reserved")
 	}
 	return abs, norm, nil
 }
@@ -150,10 +166,19 @@ func evalExisting(p, stopAt string) (string, error) {
 // isNotDir covers a path running through a regular file ("a.tex/b"), which is not ENOENT on Unix.
 func isNotDir(err error) bool { return errors.Is(err, syscall.ENOTDIR) }
 
+// MetaDir returns root/.begbeg (or a folder below it), created as plain folders: a link
+// planted there by whoever made the project folder is replaced, never followed.
+func MetaDir(root string, sub ...string) (string, error) {
+	return fsutil.RealDirs(root, append([]string{Reserved}, sub...)...)
+}
+
 // IsHidden reports whether a directory entry name is kept out of tree listings and exports.
 func IsHidden(name string) bool {
 	switch name {
-	case ".git", ".DS_Store", "Thumbs.db":
+	case ".DS_Store", "Thumbs.db":
+		return true
+	}
+	if isGitDir(name) {
 		return true
 	}
 	return strings.EqualFold(name, Reserved) || strings.HasPrefix(name, fsutil.TempPrefix)

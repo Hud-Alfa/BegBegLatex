@@ -2,6 +2,7 @@ package compile
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,11 +17,21 @@ import (
 	"github.com/begbeglatex/begbeglatex/internal/project"
 )
 
-// fakeStore serves one project directory; the scheduler only needs Dir and Settings.
+// fakeStore serves one project directory; the scheduler only needs Dir, Settings and
+// SetCompiling.
 type fakeStore struct {
 	project.Store
 	dir      string
 	settings project.Settings
+
+	mu        sync.Mutex
+	compiling []bool
+}
+
+func (f *fakeStore) SetCompiling(_ string, running bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.compiling = append(f.compiling, running)
 }
 
 func (f *fakeStore) Dir(id string) (string, error) {
@@ -47,6 +58,7 @@ type fakeRunner struct {
 	hold    chan struct{} // when set, each run waits for a receive... or for cancellation
 	started chan Phase
 	fail    bool
+	panics  bool
 	delay   time.Duration
 }
 
@@ -55,7 +67,7 @@ func (r *fakeRunner) Run(ctx context.Context, job Job) (Result, error) {
 	r.mu.Lock()
 	r.active++
 	r.peak = max(r.peak, r.active)
-	hold, fail, delay := r.hold, r.fail, r.delay
+	hold, fail, delay, panics := r.hold, r.fail, r.delay, r.panics
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
@@ -80,6 +92,9 @@ func (r *fakeRunner) Run(ctx context.Context, job Job) (Result, error) {
 			return Result{}, ctx.Err()
 		}
 	}
+	if panics {
+		panic("log parser bug")
+	}
 	if fail {
 		return Result{Log: "! Undefined control sequence.", Entries: []LogEntry{{Level: levelError, File: "main.tex", Line: 3, Message: "Undefined control sequence."}}}, nil
 	}
@@ -98,6 +113,7 @@ func (r *fakeRunner) snapshot() ([]runRecord, int) {
 type harness struct {
 	s      *scheduler
 	r      *fakeRunner
+	store  *fakeStore
 	dir    string
 	bus    *events.Bus
 	events <-chan events.Event
@@ -112,6 +128,7 @@ func newHarness(t *testing.T, delayMs, idleMs int) *harness {
 	h.prefs.CompileDelayMs, h.prefs.FullPassIdleMs = delayMs, idleMs
 	h.write("v0")
 	store := &fakeStore{dir: h.dir, settings: project.DefaultSettings()}
+	h.store = store
 	h.events = h.bus.Subscribe()
 	h.s = newScheduler(store, func() prefs.Prefs {
 		h.mu.Lock()
@@ -291,7 +308,7 @@ func TestErrorKeepsLastGoodPDF(t *testing.T) {
 	h.s.CompileNow("p", false)
 	h.nextEvent(t, StateDone)
 	pdf, build, ok := h.s.LastPDF("p")
-	if !ok || filepath.Base(pdf) != lastPDFName {
+	if !ok || filepath.Base(pdf) != build+".pdf" {
 		t.Fatalf("LastPDF %q %v", pdf, ok)
 	}
 
@@ -419,11 +436,126 @@ func TestLastPDFFromPreviousSession(t *testing.T) {
 	if _, _, ok := h.s.LastPDF("p"); ok {
 		t.Fatal("PDF reported before any build")
 	}
-	p := filepath.Join(h.dir, ".begbeg", "build", lastPDFName)
-	os.MkdirAll(filepath.Dir(p), 0o755)
+	out := filepath.Join(h.dir, ".begbeg", "build")
+	os.MkdirAll(out, 0o755)
+	os.WriteFile(filepath.Join(out, currentName), []byte("abc-7\n"), 0o644)
+	if _, _, ok := h.s.LastPDF("p"); ok {
+		t.Fatal("PDF reported although the current build's file is missing")
+	}
+	p := servedPDF(out, "abc-7")
 	os.WriteFile(p, []byte("%PDF"), 0o644)
-	if got, build, ok := h.s.LastPDF("p"); !ok || got != p || build == "" {
+	if got, build, ok := h.s.LastPDF("p"); !ok || got != p || build != "abc-7" {
 		t.Fatalf("LastPDF %q %q %v", got, build, ok)
+	}
+	os.WriteFile(filepath.Join(out, currentName), []byte("../../x"), 0o644)
+	if got, _, ok := h.s.LastPDF("p"); ok {
+		t.Fatalf("followed a bad build ID to %q", got)
+	}
+}
+
+func TestServedBuildsKeepTheLastTwo(t *testing.T) {
+	h := newHarness(t, 5, 60_000)
+	out := filepath.Join(h.dir, ".begbeg", "build")
+	os.MkdirAll(out, 0o755)
+	os.WriteFile(filepath.Join(out, "last.pdf"), []byte("%PDF"), 0o644)
+	var builds []string
+	for i := range 3 {
+		h.write(fmt.Sprint("v", i))
+		h.s.CompileNow("p", false)
+		builds = append(builds, h.nextEvent(t, StateDone).BuildID)
+	}
+	pdf, build, _ := h.s.LastPDF("p")
+	if build != builds[2] || pdf != servedPDF(out, builds[2]) {
+		t.Fatalf("LastPDF %q %q, builds %v", pdf, build, builds)
+	}
+	if got, _ := os.ReadFile(pdf); !strings.Contains(string(got), "v2") {
+		t.Fatalf("served %q", got)
+	}
+	for _, name := range []string{builds[0] + ".pdf", "last.pdf"} {
+		if _, err := os.Stat(filepath.Join(out, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s not pruned", name)
+		}
+	}
+	if _, err := os.Stat(servedPDF(out, builds[1])); err != nil {
+		t.Errorf("previous build pruned: %v", err)
+	}
+	if cur, ok := readCurrent(out); !ok || cur != builds[2] {
+		t.Errorf("current %q %v", cur, ok)
+	}
+}
+
+func TestStatusBeforeFirstBuild(t *testing.T) {
+	h := newHarness(t, 5, 60_000)
+	b, _ := json.Marshal(h.s.Status("p"))
+	if string(b) != `{"state":"idle","counts":{"errors":0,"warnings":0,"infos":0}}` {
+		t.Fatalf("status %s", b)
+	}
+}
+
+func TestStopWhileQueuedAgreesWithStatus(t *testing.T) {
+	h := newHarness(t, 60_000, 60_000)
+	h.s.Notify("p")
+	h.nextEvent(t, StateQueued)
+	h.s.Stop("p")
+	e := h.nextEvent(t, StateError)
+	if st := h.s.Status("p"); st.State != StateError || !strings.Contains(e.Message, "stopped") {
+		t.Fatalf("no build yet: status %+v event %+v", st, e)
+	}
+
+	h.s.CompileNow("p", false)
+	done := h.nextEvent(t, StateDone)
+	h.s.Notify("p")
+	h.nextEvent(t, StateQueued)
+	h.s.Stop("p")
+	e = h.nextEvent(t, StateDone)
+	if st := h.s.Status("p"); st.State != StateDone || st.BuildID != done.BuildID || e.BuildID != done.BuildID || e.Message == "" {
+		t.Fatalf("after a build: status %+v event %+v", st, e)
+	}
+}
+
+func TestTimerHonoursAutoCompileOff(t *testing.T) {
+	h := newHarness(t, 50, 60_000)
+	h.s.Notify("p")
+	h.nextEvent(t, StateQueued)
+	h.mu.Lock()
+	h.prefs.AutoCompile = false
+	h.mu.Unlock()
+	e := h.nextEvent(t, StateError)
+	if !strings.Contains(e.Message, "Auto compile is off") {
+		t.Fatalf("event %+v", e)
+	}
+	if runs, _ := h.r.snapshot(); len(runs) != 0 {
+		t.Fatalf("compiled with auto-compile off: %+v", runs)
+	}
+}
+
+func TestPanicBecomesCompileError(t *testing.T) {
+	h := newHarness(t, 5, 60_000)
+	h.r.panics = true
+	h.s.CompileNow("p", false)
+	if e := h.nextEvent(t, StateError); !strings.Contains(e.Message, "log parser bug") {
+		t.Fatalf("event %+v", e)
+	}
+	h.r.mu.Lock()
+	h.r.panics = false
+	h.r.mu.Unlock()
+	h.s.CompileNow("p", false)
+	h.nextEvent(t, StateDone)
+}
+
+func TestCompileTellsStoreAndSweepsWrappers(t *testing.T) {
+	h := newHarness(t, 5, 60_000)
+	stale := filepath.Join(h.dir, ".~begbeg-old.tex")
+	os.WriteFile(stale, []byte("x"), 0o644)
+	h.s.CompileNow("p", false)
+	h.nextEvent(t, StateDone)
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("stale wrapper left")
+	}
+	h.store.mu.Lock()
+	defer h.store.mu.Unlock()
+	if fmt.Sprint(h.store.compiling) != "[true false]" {
+		t.Fatalf("SetCompiling calls %v", h.store.compiling)
 	}
 }
 
@@ -432,7 +564,11 @@ func TestForwardAndInverseThroughScheduler(t *testing.T) {
 	if _, err := h.s.Forward("p", "main.tex", 22, 0); !errors.Is(err, ErrNoSyncTeX) {
 		t.Fatalf("err %v before any build", err)
 	}
-	rewriteSynctex(t, "article.synctex.gz", "/w/sp/my art", h.dir, filepath.Join(h.dir, ".begbeg", "build", lastSynctexName))
+	out := filepath.Join(h.dir, ".begbeg", "build")
+	os.MkdirAll(out, 0o755)
+	os.WriteFile(servedPDF(out, "abc-1"), []byte("%PDF"), 0o644)
+	os.WriteFile(filepath.Join(out, currentName), []byte("abc-1"), 0o644)
+	rewriteSynctex(t, "article.synctex.gz", "/w/sp/my art", h.dir, servedSynctex(out, "abc-1"))
 
 	box, err := h.s.Forward("p", "main.tex", 25, 0)
 	if err != nil || box.Page != 1 || box.W <= 0 {

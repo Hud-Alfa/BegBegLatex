@@ -122,6 +122,9 @@ func TestEnsureTectonicInstallsVerifiedBinary(t *testing.T) {
 		if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o755 {
 			t.Fatalf("mode %v", fi.Mode())
 		}
+		if fi, _ := os.Stat(f.m.dir); fi.Mode().Perm() != 0o700 {
+			t.Fatalf("engine dir mode %v", fi.Mode())
+		}
 	}
 	if lastReceived != int64(len(archive)) || lastTotal != int64(len(archive)) {
 		t.Fatalf("progress %d/%d", lastReceived, lastTotal)

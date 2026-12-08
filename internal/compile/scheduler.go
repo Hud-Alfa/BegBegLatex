@@ -7,7 +7,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,11 +22,23 @@ import (
 	"github.com/begbeglatex/begbeglatex/internal/project"
 )
 
-// Served copies of the last good build, inside the build dir.
-const (
-	lastPDFName     = "last.pdf"
-	lastSynctexName = "last.synctex.gz"
-)
+// A good build is served from copies named after its build ID in the build dir:
+// <buildId>.pdf and <buildId>.synctex.gz. Every build gets new files, because Windows cannot
+// replace a file the server is still sending. The current and the previous build are kept,
+// and currentName holds the current build's ID for the next session.
+const currentName = "current"
+
+var servedRE = regexp.MustCompile(`^([0-9a-z]+-[0-9]+)\.(pdf|synctex\.gz)$`)
+
+// legacyServed are the served copies older versions kept; they are removed with the first
+// new build.
+var legacyServed = []string{"last.pdf", "last.synctex.gz"}
+
+func servedPDF(outDir, buildID string) string { return filepath.Join(outDir, buildID+".pdf") }
+
+func servedSynctex(outDir, buildID string) string {
+	return filepath.Join(outDir, buildID+".synctex.gz")
+}
 
 // maxWaitFactor bounds the debounce: someone typing without pause still gets a fast pass
 // every maxWaitFactor*compileDelayMs instead of never.
@@ -52,6 +67,7 @@ type projState struct {
 	pendingSince time.Time // start of the current debounce window; zero when none
 
 	running  bool
+	swept    bool // stale wrappers removed before the first compile of this session
 	cancel   context.CancelFunc
 	stopped  bool
 	dirty    bool // a change or request arrived during the running compile
@@ -60,11 +76,12 @@ type projState struct {
 	lastEdit time.Time
 	focus    string
 
-	status    Status
-	result    Result
-	hasResult bool
-	pdf       string
-	pdfBuild  string
+	status      Status
+	beforeQueue Status // restored when a queued compile is dropped
+	result      Result
+	hasResult   bool
+	pdf         string
+	pdfBuild    string
 
 	sync      *synctexData
 	syncBuild string
@@ -137,8 +154,23 @@ func (s *scheduler) setQueued(id string, st *projState) {
 	if st.status.State == StateQueued {
 		return
 	}
+	st.beforeQueue = st.status
 	st.status.State = StateQueued
 	s.publish(id, st.status, "")
+}
+
+// unqueue drops a queued compile. The status goes back to the last finished build, or to an
+// error when there is none, and the event says the same, so a client that reloads the status
+// sees what the events showed. Caller holds s.mu.
+func (s *scheduler) unqueue(id string, st *projState, msg string) {
+	if st.status.State != StateQueued {
+		return
+	}
+	st.status = st.beforeQueue
+	if st.status.State != StateDone && st.status.State != StateError {
+		st.status.State = StateError
+	}
+	s.publish(id, st.status, msg)
 }
 
 // arm (re)starts the project's single timer. The generation check makes a timer that fired
@@ -172,6 +204,11 @@ func (s *scheduler) onTimer(id string, gen uint64) {
 		return
 	}
 	if !st.needFull && !st.wantFull && st.status.State != StateQueued {
+		return
+	}
+	if !p.AutoCompile && !st.wantFull {
+		st.needFull = false
+		s.unqueue(id, st, "Auto compile is off.")
 		return
 	}
 	s.start(id, st, st.wantFull || time.Since(st.lastEdit) >= ms(p.FullPassIdleMs), p)
@@ -220,17 +257,18 @@ func (s *scheduler) start(id string, st *projState, full bool, p prefs.Prefs) {
 	st.running, st.cancel, st.stopped, st.dirty = true, cancel, false, false
 	st.status = Status{State: StateRunning, Phase: phase, BuildID: buildID, Counts: st.status.Counts}
 	s.publish(id, st.status, "")
+	sweep := !st.swept
+	st.swept = true
 	s.wg.Add(1)
-	go s.run(ctx, id, buildID, phase, st.focus, timeout)
+	go s.run(ctx, id, buildID, phase, st.focus, timeout, sweep)
 }
 
-func (s *scheduler) run(ctx context.Context, id, buildID string, phase Phase, focus string, timeout time.Duration) {
+func (s *scheduler) run(ctx context.Context, id, buildID string, phase Phase, focus string, timeout time.Duration, sweep bool) {
 	defer s.wg.Done()
 	begin := time.Now()
-	res, outDir, err := s.compile(ctx, id, phase, focus)
-	if err == nil && res.OK {
-		err = promote(res, outDir)
-	}
+	s.store.SetCompiling(id, true)
+	res, outDir, err := s.build(ctx, id, buildID, phase, focus, sweep)
+	s.store.SetCompiling(id, false)
 	dur := time.Since(begin).Milliseconds()
 
 	p := s.prefs()
@@ -266,7 +304,7 @@ func (s *scheduler) run(ctx context.Context, id, buildID string, phase Phase, fo
 	}
 	st.status = Status{State: state, Phase: phase, BuildID: buildID, DurationMs: dur, Counts: countEntries(res.Entries)}
 	if state == StateDone {
-		st.pdf, st.pdfBuild = filepath.Join(outDir, lastPDFName), buildID
+		st.pdf, st.pdfBuild = servedPDF(outDir, buildID), buildID
 	}
 	s.publish(id, st.status, msg)
 
@@ -283,15 +321,33 @@ func (s *scheduler) run(ctx context.Context, id, buildID string, phase Phase, fo
 	}
 }
 
-func (s *scheduler) compile(ctx context.Context, id string, phase Phase, focus string) (Result, string, error) {
+// build compiles and promotes a good result. A panic in a runner or the log parser fails
+// this compile only; the scheduler and the server keep running.
+func (s *scheduler) build(ctx context.Context, id, buildID string, phase Phase, focus string, sweep bool) (res Result, outDir string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			res, err = Result{}, fmt.Errorf("internal error during compile: %v", r)
+		}
+	}()
+	res, outDir, err = s.compile(ctx, id, phase, focus, sweep)
+	if err == nil && res.OK {
+		err = promote(res, outDir, buildID)
+	}
+	return res, outDir, err
+}
+
+func (s *scheduler) compile(ctx context.Context, id string, phase Phase, focus string, sweep bool) (Result, string, error) {
 	dir, err := s.store.Dir(id)
 	if err != nil {
 		return Result{}, "", err
 	}
-	outDir := filepath.Join(dir, paths.Reserved, "build")
+	outDir := buildDir(dir)
 	settings, err := s.store.Settings(id)
 	if err != nil {
 		return Result{}, outDir, err
+	}
+	if sweep {
+		removeStaleWrappers(dir, settings.MainFile)
 	}
 	runner, err := s.runnerFor(settings)
 	if err != nil {
@@ -302,21 +358,65 @@ func (s *scheduler) compile(ctx context.Context, id string, phase Phase, focus s
 	return res, outDir, err
 }
 
-// promote copies the PDF and SyncTeX of a successful run to last.*, which is what the UI is
-// served, so a later failed run cannot take the PDF away.
-func promote(res Result, outDir string) error {
-	if err := copyFileAtomic(res.PDFPath, filepath.Join(outDir, lastPDFName)); err != nil {
+func buildDir(projectDir string) string { return filepath.Join(projectDir, paths.Reserved, "build") }
+
+// promote copies the PDF and SyncTeX of a successful run to the served copies of buildID, so
+// a later failed run cannot take the PDF away, then drops served builds older than the
+// previous one.
+func promote(res Result, outDir, buildID string) error {
+	prev, _ := readCurrent(outDir)
+	if err := copyFileAtomic(res.PDFPath, servedPDF(outDir, buildID)); err != nil {
 		return fmt.Errorf("keep PDF: %w", err)
 	}
-	syn := filepath.Join(outDir, lastSynctexName)
-	if res.SynctexPath == "" {
-		os.Remove(syn)
-		return nil
+	if res.SynctexPath != "" {
+		if err := copyFileAtomic(res.SynctexPath, servedSynctex(outDir, buildID)); err != nil {
+			return fmt.Errorf("keep SyncTeX: %w", err)
+		}
 	}
-	if err := copyFileAtomic(res.SynctexPath, syn); err != nil {
-		return fmt.Errorf("keep SyncTeX: %w", err)
+	if err := fsutil.WriteFileAtomic(filepath.Join(outDir, currentName), []byte(buildID), 0o644); err != nil {
+		return fmt.Errorf("keep PDF: %w", err)
 	}
+	pruneServed(outDir, buildID, prev)
 	return nil
+}
+
+// readCurrent returns the build ID currentName points at, if its PDF is still there.
+func readCurrent(outDir string) (string, bool) {
+	fi, ok := fsutil.RegularFile(filepath.Join(outDir, currentName))
+	if !ok || fi.Size() > 64 {
+		return "", false
+	}
+	b, err := os.ReadFile(filepath.Join(outDir, currentName))
+	if err != nil {
+		return "", false
+	}
+	id := strings.TrimSpace(string(b))
+	if m := servedRE.FindStringSubmatch(id + ".pdf"); m == nil || m[1] != id {
+		return "", false
+	}
+	if _, ok := fsutil.RegularFile(servedPDF(outDir, id)); !ok {
+		return "", false
+	}
+	return id, true
+}
+
+// pruneServed removes served copies of every build but keep. A file still being sent may
+// refuse removal on Windows; the next build retries.
+func pruneServed(outDir string, keep ...string) {
+	entries, err := os.ReadDir(outDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if slices.Contains(legacyServed, name) {
+			os.Remove(filepath.Join(outDir, name))
+			continue
+		}
+		if m := servedRE.FindStringSubmatch(name); m != nil && !slices.Contains(keep, m[1]) {
+			os.Remove(filepath.Join(outDir, name))
+		}
+	}
 }
 
 func copyFileAtomic(src, dst string) (err error) {
@@ -362,12 +462,7 @@ func (s *scheduler) Stop(id string) {
 		st.cancel()
 		return
 	}
-	if st.status.State == StateQueued {
-		st.status.State = StateIdle
-		ev := st.status
-		ev.State = StateError
-		s.publish(id, ev, "Compile stopped.")
-	}
+	s.unqueue(id, st, "Compile stopped.")
 }
 
 func (s *scheduler) Status(id string) Status {
@@ -379,6 +474,8 @@ func (s *scheduler) Status(id string) Status {
 	return Status{State: StateIdle}
 }
 
+// LastPDF returns <build dir>/<buildId>.pdf of the last good build. The file is never
+// rewritten in place; it is deleted once two newer builds succeeded.
 func (s *scheduler) LastPDF(id string) (string, string, bool) {
 	s.mu.Lock()
 	if st := s.projects[id]; st != nil && st.pdf != "" {
@@ -391,12 +488,20 @@ func (s *scheduler) LastPDF(id string) (string, string, bool) {
 	if err != nil {
 		return "", "", false
 	}
-	p := filepath.Join(dir, paths.Reserved, "build", lastPDFName)
-	fi, err := os.Stat(p)
-	if err != nil || !fi.Mode().IsRegular() {
+	outDir := buildDir(dir)
+	if build, ok := readCurrent(outDir); ok {
+		return servedPDF(outDir, build), build, true
+	}
+	return "", "", false
+}
+
+// servedBuild returns the build dir and ID of the last good build, this session or before.
+func (s *scheduler) servedBuild(id string) (string, string, bool) {
+	p, build, ok := s.LastPDF(id)
+	if !ok {
 		return "", "", false
 	}
-	return p, "m" + strconv.FormatInt(fi.ModTime().UnixMilli(), 36), true
+	return filepath.Dir(p), build, true
 }
 
 func (s *scheduler) LastResult(id string) (Result, bool) {
@@ -427,12 +532,15 @@ func (s *scheduler) syncFor(id string) (*synctexData, map[int]string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	synPath := filepath.Join(dir, paths.Reserved, "build", lastSynctexName)
-	fi, err := os.Stat(synPath)
-	if err != nil {
+	outDir, build, ok := s.servedBuild(id)
+	if !ok {
 		return nil, nil, ErrNoSyncTeX
 	}
-	key := synPath + "@" + strconv.FormatInt(fi.ModTime().UnixNano(), 10)
+	synPath := servedSynctex(outDir, build)
+	if _, ok := fsutil.RegularFile(synPath); !ok {
+		return nil, nil, ErrNoSyncTeX
+	}
+	key := build
 
 	s.mu.Lock()
 	st := s.state(id)

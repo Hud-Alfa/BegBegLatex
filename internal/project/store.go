@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -63,6 +64,7 @@ type store struct {
 
 	watchMu      sync.Mutex
 	watchers     map[string]*watcher
+	compiling    map[string]time.Time // zero while a compile runs, else when the last one ended
 	pollInterval time.Duration
 	selfWindow   time.Duration
 }
@@ -91,6 +93,7 @@ func NewStore(projectsDir, appDataDir string, bus *events.Bus, onChange func(pro
 		lastTouch:    map[string]time.Time{},
 		selfWrites:   map[string]time.Time{},
 		watchers:     map[string]*watcher{},
+		compiling:    map[string]time.Time{},
 		pollInterval: 500 * time.Millisecond,
 		selfWindow:   time.Second,
 	}, nil
@@ -145,6 +148,10 @@ func cleanMainFile(p string) (string, error) {
 	if !strings.EqualFold(filepath.Ext(c), ".tex") {
 		return "", fmt.Errorf("%w: main file must be a .tex file", ErrInvalid)
 	}
+	// Engines get the name on their command line, where a leading dash is an option.
+	if strings.HasPrefix(path.Base(c), "-") {
+		return "", fmt.Errorf("%w: main file name must not start with '-'", ErrInvalid)
+	}
 	return c, nil
 }
 
@@ -162,6 +169,14 @@ func validBibcmd(b string) bool {
 
 func readMeta(root string) (meta, bool, error) {
 	var m meta
+	// A .begbeg or project.json that is a link was not written by the app; it is ignored and
+	// replaced on the next write.
+	if fi, err := os.Lstat(filepath.Join(root, paths.Reserved)); err == nil && !fi.IsDir() {
+		return meta{}, false, nil
+	}
+	if fi, err := os.Lstat(metaPath(root)); err == nil && !fi.Mode().IsRegular() {
+		return meta{}, false, nil
+	}
 	found, err := fsutil.ReadJSON(metaPath(root), &m)
 	if err != nil {
 		var syn *json.SyntaxError
@@ -183,6 +198,9 @@ func readMeta(root string) (meta, bool, error) {
 }
 
 func writeMeta(root string, m meta) error {
+	if _, err := paths.MetaDir(root); err != nil {
+		return err
+	}
 	return fsutil.WriteJSON(metaPath(root), m)
 }
 
@@ -526,8 +544,10 @@ func (s *store) OpenFolder(dir string) (Project, error) {
 	}
 	id := newID()
 	if found {
-		// Shell escape lets TeX run programs; never inherit it from a folder the app did not create.
-		m.ShellEscape = false
+		// Shell escape lets TeX run programs, and the engine settings pick which programs run;
+		// none of them is inherited from a folder the app did not create.
+		d := DefaultSettings()
+		m.Engine, m.Compiler, m.Bibcmd, m.ShellEscape = d.Engine, d.Compiler, d.Bibcmd, d.ShellEscape
 		m.UpdatedAt = time.Now().UTC()
 	} else {
 		m = newMeta(real, filepath.Base(real))
@@ -598,7 +618,7 @@ func detectMainFile(root string) string {
 	var tex []string
 	for _, e := range entries {
 		if e.Type().IsRegular() && strings.EqualFold(filepath.Ext(e.Name()), ".tex") {
-			if _, err := paths.Clean(e.Name(), false); err == nil {
+			if _, err := cleanMainFile(e.Name()); err == nil {
 				tex = append(tex, e.Name())
 			}
 		}
